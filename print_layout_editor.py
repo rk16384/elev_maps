@@ -34,7 +34,7 @@ Editor controls:
     - "Band height" slider: vertical room reserved for the title block
     - '[' / ']': previous / next print size
     - 's' or Enter: save the current size's settings into mesh_settings.json
-    - 'a': save every size's settings + render print_<name>_<size>.png for all sizes
+    - 'a': save every size's settings + render outputs/print_<name>_<size>.png for all sizes
     - 'q': quit
 
 The interactive editor previews layout using a downscaled shadow composite; press
@@ -126,7 +126,9 @@ def load_weighted_font(family: str, size: int, weight: float) -> "ImageFont.Free
     return font
 
 
-BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+from gb_paths import mountains_root, outputs_dir, print_filename
+
+BASE_DIR = mountains_root()
 DEFAULTS_PATH = Path(__file__).resolve().parent / "print_layout_defaults.json"
 WHITE_THRESHOLD = 250
 # Interactive editor loads the shadow composite downscaled to this longest side.
@@ -968,7 +970,8 @@ def run_batch(
     for size_key in sizes:
         cfg = resolve_config(defaults, mesh_settings, size_key)
         logo_img = load_logo(cfg)
-        out_path = folder / f"{'gpx_' if gpx else ''}print_{name}_{size_key}.png"
+        out_path = outputs_dir(folder) / print_filename(name, size_key, gpx)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         result, export_dpi = compose_and_save_print(
             out_path,
             placement,
@@ -1249,7 +1252,8 @@ def run_editor(
         for size_key in sizes:
             cfg = configs[size_key]
             logo_img = get_logo(cfg)
-            out_path = folder / f"{'gpx_' if gpx else ''}print_{name}_{size_key}.png"
+            out_path = outputs_dir(folder) / print_filename(name, size_key, gpx)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             result, export_dpi = compose_and_save_print(
                 out_path,
                 full_placement,
@@ -1503,7 +1507,7 @@ def main() -> int:
     )
     parser.add_argument(
         "name",
-        help="Folder name within /Volumes/sandisk1/data_cache/mountain_mesh_data/",
+        help="Folder name within /Volumes/sandisk1/gradientbounds/mountains/",
     )
     parser.add_argument("--title", help="Main title text (line 1).")
     parser.add_argument("--elevation", help="Subtitle text (line 2).")

@@ -5,7 +5,7 @@ Usage:
     python add_mountain_titles.py <name> --title "Mt. Baker"
 
 Behavior:
-    - Reads latest shadow_*.png from /Volumes/sandisk1/data_cache/mountain_mesh_data/<name>/
+    - Reads latest shadow_*.png from /Volumes/sandisk1/gradientbounds/mountains/<name>/
     - Loads title defaults from mesh_settings.json -> title_settings
     - Uses system Montserrat font (by family name)
     - Saves output as title_<input_stem>.png in same folder
@@ -22,7 +22,9 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 
-BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+from gb_paths import mountains_root
+
+BASE_DIR = mountains_root()
 WHITE_THRESHOLD = 250
 POSTER_WIDTH_IN = 20.0
 POSTER_HEIGHT_IN = 16.0
@@ -424,7 +426,7 @@ def main() -> int:
         "name",
         nargs="?",
         default="mt-baker",
-        help="Folder name within /Volumes/sandisk1/data_cache/mountain_mesh_data/ (e.g., mt-baker)",
+        help="Folder name within /Volumes/sandisk1/gradientbounds/mountains/ (e.g., mt-baker)",
     )
     parser.add_argument(
         "--title",

@@ -101,8 +101,8 @@ class MapData:
     def __post_init__(self):
         """Load data from location config"""
         # determine base directory for caches/outputs
-        self.base_dir = self.base_dir or os.getenv("ELEV_MAPS_BASE_DIR") or os.path.dirname(os.path.abspath(__file__))
-        self.base_dir = os.path.abspath(self.base_dir)
+        from gb_paths import base_dir as _gb_base_dir
+        self.base_dir = os.path.abspath(_gb_base_dir(self.base_dir))
 
         # load location config
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'location_configs.json'), 'r') as f:
@@ -187,13 +187,15 @@ class MapData:
 
     def make_output_dir(self):
         """Create the output directory if it doesn't exist."""
-        output_root = os.path.join(self.base_dir, self.output_dir)
+        from gb_paths import outputs_dir
+        output_root = str(outputs_dir(self.cache_dir))
         os.makedirs(output_root, exist_ok=True)
         self.output_dir = output_root
 
     def _init_cache_dir(self) -> None:
         """Generate the path for the cache directory."""
-        cache_root = os.path.join(self.base_dir, "data_cache")
+        from gb_paths import maps_root
+        cache_root = str(maps_root(self.base_dir))
         os.makedirs(cache_root, exist_ok=True)
         cache_path = os.path.join(cache_root, self.location_name)
         os.makedirs(cache_path, exist_ok=True)
@@ -325,7 +327,8 @@ class MapData:
             - bbox: bounds of the clipped polygon (for DEM fetching)
             - cache_bbox: bounds of the unclipped polygon (for consistent cache paths)
         """
-        cache_root = os.path.join(self.base_dir, "data_cache")
+        from gb_paths import maps_shared_dir
+        cache_root = str(maps_shared_dir(self.base_dir))
         state_layer = StateBoundaryLayer(cache_dir=cache_root, location_name=self.location_name.lower())
         geo_name = self.geographic_name()
         

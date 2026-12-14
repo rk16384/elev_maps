@@ -821,7 +821,7 @@ STANDALONE_GEOJSON = {
     ],
 }
 
-STANDALONE_OUTPUT_DIR = "/Volumes/sandisk1/data_cache/mountain_mesh_data/standalone"
+STANDALONE_OUTPUT_DIR = "/Volumes/sandisk1/gradientbounds/mountains/standalone"
 STANDALONE_OUTPUT_FILENAME = "extracted_dem.tif"
 
 

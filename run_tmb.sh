@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PY=${PY:-$HOME/miniconda3/envs/rvt_env/bin/python}
 LOC="Mont Blanc TMB"
-SRC=/Volumes/sandisk1/data_cache/mountain_mesh_data/cerk-montblanc
-CACHE="/Volumes/sandisk1/data_cache/$LOC"
+SRC=/Volumes/sandisk1/gradientbounds/mountains/cerk-montblanc
+CACHE="/Volumes/sandisk1/gradientbounds/maps/$LOC"
 DEM=$(ls "$CACHE/${LOC}_dem_"*.tif 2>/dev/null | head -1 || true)
 
 # 1. multi-source DEM (France IGN / Swiss swissALTI3D / Italy TINITALY / Copernicus fallback)

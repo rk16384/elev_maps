@@ -8,7 +8,7 @@ import cv2
 import math
 # Load dem_subset.tif file
 dem_subset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dem_subset.tif")
-full_dem_path = "/Volumes/sandisk1/data_cache/Utah/elevation_dem/elevation_dem_Utah_-114.043_37.000_-109.046_42.000_mosaic.tif"
+full_dem_path = "/Volumes/sandisk1/gradientbounds/maps/Utah/elevation_dem/elevation_dem_Utah_-114.043_37.000_-109.046_42.000_mosaic.tif"
 
 def load_dem(dem_path):
     

@@ -14,7 +14,7 @@ Usage:
     python drop_shadow_editor.py <name> --auto-accept
     python drop_shadow_editor.py <name> --gpx   # gpx_mesh_render_* -> gpx_shadow_*
 
-    Where <name> is a folder within /Volumes/sandisk1/data_cache/mountain_mesh_data/ (e.g., mt-baker).
+    Where <name> is a folder within /Volumes/sandisk1/gradientbounds/mountains/ (e.g., mt-baker).
     The script will find and use the most recent mesh_render_*.png in that folder.
 
 Controls:
@@ -44,7 +44,9 @@ DEFAULT_SHADOW_SETTINGS = {
     "blur_pct": 52.59938837920489 / min(LEGACY_REF_WIDTH, LEGACY_REF_HEIGHT),
     "shadow_gray": 172,
 }
-BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+from gb_paths import mountains_root
+
+BASE_DIR = mountains_root()
 # Interactive preview cap; full-resolution composite runs only on save.
 PREVIEW_MAX = 800
 
@@ -601,7 +603,7 @@ def main() -> int:
         "name",
         nargs="?",
         default="tetons",
-        help="Folder name within /Volumes/sandisk1/data_cache/mountain_mesh_data/ (e.g., mt-baker)",
+        help="Folder name within /Volumes/sandisk1/gradientbounds/mountains/ (e.g., mt-baker)",
     )
     parser.add_argument(
         "--auto-accept",

@@ -44,14 +44,14 @@ from dem_raster_utils import (
 # NOTE: For Aspen, use extracted_dem_usgs.tif (clean USGS 3DEP data).
 #       The original extracted_dem.tif is heavily corrupted with canopy/vegetation errors.
 DEFAULT_INPUT_DEM = (
-    "/Volumes/sandisk1/data_cache/mountain_mesh_data/aspen/extracted_dem_usgs.tif"
+    "/Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_usgs.tif"
 )
 
 # Output path.  "--output" on the command line overrides this.
 # The input file is NEVER overwritten; if you accidentally set this to the
 # same path the script will error before writing.
 DEFAULT_OUTPUT_DEM = (
-    "/Volumes/sandisk1/data_cache/mountain_mesh_data/aspen/extracted_dem_usgs_denoised.tif"
+    "/Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_usgs_denoised.tif"
 )
 
 # Write a hillshade PNG next to the output for visual QA?

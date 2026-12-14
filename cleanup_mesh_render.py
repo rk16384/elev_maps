@@ -10,7 +10,7 @@ Usage:
     python cleanup_mesh_render.py <name> --threshold 250
     python cleanup_mesh_render.py /path/to/image.png
 
-    Where <name> is a folder within /Volumes/sandisk1/data_cache/mountain_mesh_data/
+    Where <name> is a folder within /Volumes/sandisk1/gradientbounds/mountains/
 """
 
 import argparse
@@ -20,7 +20,9 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+from gb_paths import mountains_root
+
+BASE_DIR = mountains_root()
 
 
 def find_background_mask(img: Image.Image, threshold: int = 245) -> np.ndarray:
@@ -102,7 +104,7 @@ def main() -> int:
     )
     parser.add_argument(
         "name",
-        help="Folder name in mountain_mesh_data, or direct path to image",
+        help="Folder name in gradientbounds/mountains, or direct path to image",
     )
     parser.add_argument(
         "--threshold",

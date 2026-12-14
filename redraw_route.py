@@ -9,7 +9,7 @@ ns = {"np": np, "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont}
 for n in ast.parse(src).body:
     if isinstance(n, ast.FunctionDef) and n.name in ("load_gpx_track", "draw_route_on_hillshade", "_draw_mile_markers"):
         exec(ast.get_source_segment(src, n), ns)
-d = "/Volumes/sandisk1/data_cache/St. George Marathon/"; loc = "St. George Marathon"
+d = "/Volumes/sandisk1/gradientbounds/maps/St. George Marathon/"; loc = "St. George Marathon"
 meta = json.load(open(f"{d}{loc}_print_meta.json"))
 class Dem:  # minimal stand-in for dem_data.rio
     class rio:

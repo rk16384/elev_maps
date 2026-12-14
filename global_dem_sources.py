@@ -371,7 +371,8 @@ def main():
     geom = gj["features"][0]["geometry"] if gj.get("type") == "FeatureCollection" else gj
     bbox = shape(geom).bounds
 
-    cache_dir = Path(args.base_dir) / "data_cache" / args.location
+    from gb_paths import maps_root
+    cache_dir = maps_root(args.base_dir) / args.location
     dem, src_id, names, grid, raw = build_dem(bbox, args.res, cache_dir / "tile_cache_global")
 
     holes = np.isnan(dem)

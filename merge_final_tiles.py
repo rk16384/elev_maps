@@ -10,8 +10,8 @@ from rasterio.enums import Resampling
 import rioxarray
 
 # Configuration
-INTERMEDIATE_DIR = "/Volumes/sandisk1/data_cache/Oregon/elevation_dem/tiles/merge_intermediate"
-OUTPUT_DIR = "/Volumes/sandisk1/data_cache/Oregon/elevation_dem"
+INTERMEDIATE_DIR = "/Volumes/sandisk1/gradientbounds/maps/Oregon/elevation_dem/tiles/merge_intermediate"
+OUTPUT_DIR = "/Volumes/sandisk1/gradientbounds/maps/Oregon/elevation_dem"
 LOCATION_NAME = "Oregon"
 
 # Downsample factor (2 = half resolution, 4 = quarter resolution)

@@ -5,7 +5,7 @@ Composite a mountain's print image into every frame mask for a ratio.
 Picks the print_<name>_WxH.png whose size reduces to the requested ratio
 (e.g. 5x4 -> print_<name>_10x8.png), optionally opens a GUI to save a square
 zoomed-in crop, then runs make_mockups.py for every mask in
-~/Desktop/frame_masks/<ratio>/.
+/Volumes/sandisk1/gradientbounds/frame_masks/<ratio>/.
 
 Example:
     python place_mountain.py mt-baker 5x4
@@ -26,10 +26,12 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-MOUNTAIN_ROOT = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
-MAPS_ROOT = Path("/Volumes/sandisk1/output")  # maps_print_layout.py output
+from gb_paths import frame_masks_root, mockups_dir, maps_root, mountains_root, outputs_dir
+
+MOUNTAIN_ROOT = mountains_root()
+MAPS_ROOT = maps_root()
 SEARCH_ROOTS = (MOUNTAIN_ROOT, MAPS_ROOT)
-MASK_ROOT = Path("/Users/ryankuhn/Desktop/frame_masks")
+MASK_ROOT = frame_masks_root()
 SUPPORTED_MASK_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 RATIO_PATTERN = re.compile(r"(\d+)x(\d+)")
 PRINT_SIZE_PATTERN = re.compile(r"_(\d+)x(\d+)$")
@@ -46,7 +48,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "mountain",
         help=(
             "Mountain slug (e.g. mt-baker) or map location name "
-            "(e.g. 'St. George Marathon'); searched in mountain_mesh_data/ then output/."
+            "(e.g. 'St. George Marathon'); searched in gradientbounds/mountains/ then gradientbounds/maps/."
         ),
     )
     parser.add_argument("ratio", help="Ratio folder name, e.g. 5x4")
@@ -166,7 +168,7 @@ def _print_image_for_ratio(mountain_dir: Path, ratio: str, gpx: bool = False) ->
     target = _reduce_ratio(*_parse_ratio(ratio))
     matches: list[tuple[int, Path]] = []
     available: list[str] = []
-    for file_path in mountain_dir.glob("gpx_print_*.png" if gpx else "print_*.png"):
+    for file_path in outputs_dir(mountain_dir).glob("gpx_print_*.png" if gpx else "print_*.png"):
         if file_path.name.startswith("._"):
             continue
         size_match = PRINT_SIZE_PATTERN.search(file_path.stem)
@@ -181,7 +183,7 @@ def _print_image_for_ratio(mountain_dir: Path, ratio: str, gpx: bool = False) ->
         found = ", ".join(sorted(available)) or "none"
         kind = "gpx print" if gpx else "print"
         raise FileNotFoundError(
-            f"No {kind} image in {mountain_dir} matches ratio {ratio} "
+            f"No {kind} image in {outputs_dir(mountain_dir)} matches ratio {ratio} "
             f"(reduced {target[0]}x{target[1]}). Available sizes: {found}."
         )
     matches.sort(key=lambda item: (item[0], item[1].stat().st_mtime), reverse=True)
@@ -406,9 +408,10 @@ def run_for_mountain(
     print_image = _print_image_for_ratio(mountain_dir, ratio, gpx=gpx)
 
     prefix = "gpx_" if gpx else ""
-    baseline_dir = mountain_dir / f"{prefix}{ratio}"
-    output_dir = mountain_dir / f"{prefix}{ratio}{output_suffix}"
-    compare_dir = mountain_dir / f"{prefix}{ratio}_compare"
+    mockup_root = mockups_dir(mountain_dir)
+    baseline_dir = mockup_root / f"{prefix}{ratio}"
+    output_dir = mockup_root / f"{prefix}{ratio}{output_suffix}"
+    compare_dir = mockup_root / f"{prefix}{ratio}_compare"
     compare = compare and bool(output_suffix) and photoreal
     output_dir.mkdir(parents=True, exist_ok=True)
 

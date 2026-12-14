@@ -5,7 +5,22 @@ Two print-product pipelines from elevation data:
 - **Mountains** — 3D terrain mesh posters (PyVista render → drop shadow → titles / print sizes)
 - **States** — top-down hillshade posters of states and custom regions (`maps_main.py` → print layout)
 
-Most scripts expect an external drive at `/Volumes/sandisk1`. Mountain working data lives under `/Volumes/sandisk1/data_cache/mountain_mesh_data/<name>/`. State caches and posters live under `/Volumes/sandisk1/data_cache/<Location>/` and `/Volumes/sandisk1/output/<Location>/`. The `mountain_mesh_data/` folder in this repo is settings/templates, not the runtime cache.
+Most scripts expect an external drive at `/Volumes/sandisk1`. All runtime data lives under `/Volumes/sandisk1/gradientbounds/`:
+
+```
+gradientbounds/
+  mountains/<name>/            mesh data (polygon.json, mesh_settings.json, renders, shadows)
+    outputs/print_<name>_<W>x<H>.png
+    mockups/<ratio>/           e.g. mockups/5x4/, mockups/5x4_realistic/
+  maps/<Location>/             map cache (DEM, hillshade, _print_* artifacts, settings)
+    outputs/print_<Location>_<W>x<H>.png
+    mockups/<ratio>/
+  frame_masks/<ratio>/         frame mask images used by place_mountain.py
+  maps/_shared/                caches shared by all maps (state_boundary/, water_features/)
+  _legacy_output/              old loose outputs from before this layout
+```
+
+Print files use one naming pattern for both pipelines: `print_<name>_<W>x<H>.png` (e.g. `print_alta_18x12.png`). Paths are defined in `gb_paths.py`. The `mountain_mesh_data/` folder in this repo is settings/templates, not the runtime cache.
 
 ---
 
@@ -67,15 +82,15 @@ drop_shadow_editor.py        →  shadow_mesh_render_*.png
         ↓
 add_mountain_titles.py       →  title_shadow_*.png          (titles on the image)
    or
-print_layout_editor.py       →  print_<name>_<size>.png     (multi-size print files)
+print_layout_editor.py       →  outputs/print_<name>_<size>.png  (multi-size print files)
         ↓
-place_mountain.py            →  room mockups
+place_mountain.py            →  mockups/<ratio>/  (room mockups)
 ```
 
 ### 1. Set up a location
 
 ```bash
-mkdir -p /Volumes/sandisk1/data_cache/mountain_mesh_data/my-peak
+mkdir -p /Volumes/sandisk1/gradientbounds/mountains/my-peak
 ```
 
 Add `polygon.json` (GeoJSON FeatureCollection, WGS84). [geojson.io](https://geojson.io/) works. For **radius** mode, two points are enough: center + a point on the circle.
@@ -104,7 +119,7 @@ Optional 3D-print export:
 
 ```bash
 python interactive_mesh.py aspen --auto-accept --export-stl --min-pixel-size-m 10
-python reduce_stl_mesh.py /Volumes/sandisk1/data_cache/mountain_mesh_data/aspen/terrain_mesh_*.stl --target-faces 150000
+python reduce_stl_mesh.py /Volumes/sandisk1/gradientbounds/mountains/aspen/terrain_mesh_*.stl --target-faces 150000
 ```
 
 If the white background is dirty after render:
@@ -136,10 +151,10 @@ python add_mountain_titles.py mt-rainier \
 
 Writes `title_<shadow_stem>.png`. Typography is percent-of-height so it scales with render resolution.
 
-Then room mockups (needs masks in `~/Desktop/frame_masks/<ratio>/`):
+Then room mockups (needs masks in `/Volumes/sandisk1/gradientbounds/frame_masks/<ratio>/`):
 
 ```bash
-python place_mountain.py mt-rainier 5x4
+python place_mountain.py mt-rainier 5x4   # -> mountains/mt-rainier/mockups/5x4_realistic/
 ```
 
 **B. Multi-size print layouts**
@@ -160,7 +175,7 @@ Sizes (300 DPI, from `print_layout_defaults.json`): `6x4`, `7x5`, `10x8`, `14x11
 - **`f`**: cycle Title / Subtitle / Logo
 - **`[` / `]`**: previous / next size
 - **`s`**: save current size
-- **`a`**: save all sizes and write every `print_<name>_<size>.png`
+- **`a`**: save all sizes and write every `outputs/print_<name>_<size>.png`
 
 Per-size overrides are stored in `mesh_settings.json` → `print_layouts`.
 
@@ -173,8 +188,8 @@ Draws a GPX track on the mesh as a burnt-orange ribbon. Each step takes `--gpx`,
 ```
 interactive_mesh.py --gpx <file>   →  gpx_mesh_render_*.png
 drop_shadow_editor.py --gpx        →  gpx_shadow_mesh_render_*.png
-print_layout_editor.py --gpx       →  gpx_print_<name>_<size>.png
-place_mountain.py <name> <ratio> --gpx  →  gpx_<ratio>_realistic/gpx_print_*__<mask>.png (+ __zoom.png)
+print_layout_editor.py --gpx       →  outputs/gpx_print_<name>_<size>.png
+place_mountain.py <name> <ratio> --gpx  →  mockups/gpx_<ratio>_realistic/gpx_print_*__<mask>.png (+ __zoom.png)
 ```
 
 Example (`twinpeaks`, with `Broad-Fork-Twin.gpx` in the folder):
@@ -248,7 +263,7 @@ maps_main.py                 →  <Location>_print_hillshade.png  (opens tone sl
         ↓  (optional)
 hillshade_adjust.py          →  re-tone later without rerunning maps_main
         ↓
-maps_print_layout.py         →  output/<Location>/print_<Location>_<size>.png
+maps_print_layout.py         →  maps/<Location>/outputs/print_<Location>_<size>.png
 ```
 
 Configured locations include **Oregon**, **Michigan**, **Utah**, **Utah_hillshade**, **Minnesota**, **Idaho**, plus custom boxes (**Priest Lake**, **Astoria**, **St. George Marathon**, **BigCottonwoodMarathon**).
@@ -265,7 +280,7 @@ python maps_main.py Michigan --debug-grid
 
 `--base-dir` defaults to `/Volumes/sandisk1`. Override with `--base-dir` or `ELEV_MAPS_BASE_DIR`.
 
-Writes to `<base-dir>/data_cache/<Location>/`:
+Writes to `<base-dir>/gradientbounds/maps/<Location>/`:
 
 - `<Location>_print_hillshade.png`
 - `<Location>_print_shadow.png`
@@ -291,7 +306,7 @@ python hillshade_adjust.py Utah
 python hillshade_adjust.py Utah --auto-accept   # reapply saved settings, no window
 ```
 
-Only the terrain is adjusted. The GPX route and mile markers sit on their own layer and are drawn on top afterwards, so their colors don't change. Files in `data_cache/<Location>/`:
+Only the terrain is adjusted. The GPX route and mile markers sit on their own layer and are drawn on top afterwards, so their colors don't change. Files in `gradientbounds/maps/<Location>/`:
 
 - `<Location>_print_hillshade_base.png`: terrain, unadjusted, no route
 - `<Location>_print_route.png`: route layer, for race posters only
@@ -310,13 +325,13 @@ python maps_print_layout.py Utah --auto-accept \
   --sizes 20x30,24x32
 ```
 
-Writes `<base-dir>/output/<Location>/print_<Location>_<size>.png`.
+Writes `<base-dir>/gradientbounds/maps/<Location>/outputs/print_<Location>_<size>.png`.
 
 Sizes (300 DPI, from `print_layout_maps_defaults.json`): `6x4`, `7x5`, `10x8`, `14x11`, `18x12`, `18x24`, `20x30`, `24x32`, `30x20`.
 
 Editor: **`f`** cycles Map / Title / Subtitle / Logo, **`[` / `]`** change size, **`s`** saves, **`a`** renders all sizes.
 
-Per-location layout overrides: `<base-dir>/data_cache/<Location>/<Location>_print_layout_settings.json`.
+Per-location layout overrides: `<base-dir>/gradientbounds/maps/<Location>/<Location>_print_layout_settings.json`.
 
 **Drop shadow darkness.** Use the **Shadow darkness** slider in the editor. It applies to every print size: `1.0` is as rendered, `1.5` is 50% darker, `0.5` is half as dark. Pressing `s` or `a` saves it as `"shadow_strength"` in that location's `_print_layout_settings.json`. The default for all locations is `"shadow_strength"` in `print_layout_maps_defaults.json`, and a location's own value overrides it. `--auto-accept` uses the saved value. No need to rerun `maps_main.py`.
 
@@ -336,7 +351,7 @@ Useful keys: `common.do_hillshade`, `hillshade_config` (sun, exaggeration, `rend
 
 Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as States, plus a GPX route with mile markers.
 
-1. **Folder:** `/Volumes/sandisk1/data_cache/<Location>/` with the race `.gpx`. `<Location>` must match the config key exactly, because cache and output paths are built from it.
+1. **Folder:** `/Volumes/sandisk1/gradientbounds/maps/<Location>/` with the race `.gpx`. `<Location>` must match the config key exactly, because cache and output paths are built from it.
 2. **Config:** copy the `"St. George Marathon"` entry in `location_configs.json` to a new key `<Location>`. Then change:
    - `coordinates`: the bounding box as `[lat, lon]` pairs. Note this is **lat first**, the reverse of GeoJSON. `maps_main.py` does **not** read a `polygon.json`; if you drew the box on geojson.io, swap each pair.
    - `route_config.gpx_path`: absolute path to the race GPX.
@@ -348,10 +363,10 @@ Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as State
    python hillshade_adjust.py BigCottonwoodMarathon     # optional: re-tone later, route stays on top
    python maps_print_layout.py BigCottonwoodMarathon \
      --title "Big Cottonwood Marathon" --subtitle "2026"
-   python place_mountain.py BigCottonwoodMarathon 5x4   # mockups from output/<Location>/print_*_10x8.png
+   python place_mountain.py BigCottonwoodMarathon 5x4   # mockups/5x4_realistic/ from outputs/print_*_10x8.png
    ```
 
-`place_mountain.py` looks in `mountain_mesh_data/` and then `/Volumes/sandisk1/output/`, so it accepts map location names too. Don't pass `--gpx` here: that flag is for mountain `gpx_print_*` files, and race prints are plain `print_*` files.
+`place_mountain.py` looks in `gradientbounds/mountains/` and then `gradientbounds/maps/` (reading each folder's `outputs/`), so it accepts map location names too. Don't pass `--gpx` here: that flag is for mountain `gpx_print_*` files, and race prints are plain `print_*` files.
 
 **Changing the box.** Edit `coordinates` in the config, not just `polygon.json`. Cache files have the box's corners in their names, so a new box gets a fresh download and render automatically, with no cache to delete. To redo the same box, delete its `<Location>_dem_*`, `_hillshade_*.pkl` and `_shadow_*.pkl` files. The elevation tiles in `elevation_dem/tiles/` can stay.
 
@@ -378,8 +393,8 @@ The paper's orientation follows the map's shape, so a wide race box gets landsca
 
 ## Notes
 
-- Mountain scripts hardcode `/Volumes/sandisk1/data_cache/mountain_mesh_data/`. The folder in git is templates/settings.
+- Drive paths come from `gb_paths.py` (`/Volumes/sandisk1/gradientbounds/`, overridable with `ELEV_MAPS_BASE_DIR`). The `mountain_mesh_data/` folder in git is templates/settings.
 - Logo path is in the print-layout JSON files (`logo_path`).
-- Frame mockups are not in the repo; `place_mountain.py` reads `~/Desktop/frame_masks/<ratio>/`.
+- Frame mockups are not in the repo; `place_mountain.py` reads `/Volumes/sandisk1/gradientbounds/frame_masks/<ratio>/`.
 - Elevation and water come from public USGS 3DEP / NHD. No API keys.
 - `debug_map.py Utah` visualizes DEM tile coverage if a state mosaic looks wrong.

@@ -10,10 +10,10 @@ There is no public per-tile GeoTIFF URL; LAS → DEM is done locally with laspy 
 
 Example (test with 2 tiles only):
   conda run -n rvt_env python pitkin_dem_pipeline.py \\
-    mountain_mesh_data/aspen/polygon.json \\
-    --output-dir mountain_mesh_data/aspen/pitkin_work \\
+    /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json \\
+    --output-dir /Volumes/sandisk1/gradientbounds/mountains/aspen/pitkin_work \\
     --max-tiles 2 \\
-    --merge mountain_mesh_data/aspen/extracted_dem_pitkin.tif
+    --merge /Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_pitkin.tif
 
 Full run for all intersecting tiles can be many GB of LAS and long runtime.
 """

@@ -1853,8 +1853,8 @@ def get_state_bbox_and_mask(state_name, land_only=True, location_name="unnamed",
     Get the state polygon, bounding box, and (optionally) a mask for a DEM.
     If dem_data is provided, returns the mask as well.
     """
-    cache_root = base_dir or os.getenv("ELEV_MAPS_BASE_DIR") or os.path.dirname(os.path.abspath(__file__))
-    cache_root = os.path.join(os.path.abspath(cache_root), "data_cache")
+    from gb_paths import maps_shared_dir
+    cache_root = str(maps_shared_dir(base_dir))
     state_layer = StateBoundaryLayer(cache_dir=cache_root, location_name=location_name)
     state_polygon = state_layer.get_state_polygon(state_name, land_only=land_only)
     bbox = state_polygon.bounds
@@ -1971,7 +1971,7 @@ Examples:
     python maps_main.py "St. George Marathon" --base-dir /Volumes/sandisk1
     python maps_main.py Michigan --debug-grid
 
-The generated artifacts are saved to <base_dir>/data_cache/<location>/:
+The generated artifacts are saved to <base_dir>/gradientbounds/maps/<location>/:
     <location>_print_hillshade.png  - Final RGBA hillshade
     <location>_print_shadow.png     - RGBA shadow image
     <location>_print_meta.json      - Metadata for the layout editor

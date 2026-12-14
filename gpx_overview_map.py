@@ -4,7 +4,7 @@ Writes a standalone Leaflet HTML map with a topo basemap (towns + peaks labeled)
 each track drawn in its own color and labeled at its midpoint.
 
 Usage:
-    python gpx_overview_map.py /Volumes/sandisk1/data_cache/mountain_mesh_data/cerk-montblanc
+    python gpx_overview_map.py /Volumes/sandisk1/gradientbounds/mountains/cerk-montblanc
     python gpx_overview_map.py <gpx_dir> -o out.html
 """
 import argparse

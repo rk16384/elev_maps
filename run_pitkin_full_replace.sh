@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="/Users/ryankuhn/Documents/python_projects/elev_maps"
-ASPEN="/Volumes/sandisk1/data_cache/mountain_mesh_data/aspen"
+ASPEN="/Volumes/sandisk1/gradientbounds/mountains/aspen"
 POLYGON="$REPO/mountain_mesh_data/aspen/polygon.json"
 WORK="$ASPEN/pitkin_work"
 NEW_DEM="$ASPEN/extracted_dem.tif.new"

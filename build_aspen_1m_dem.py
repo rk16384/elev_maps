@@ -30,7 +30,9 @@ from shapely.geometry import shape, mapping, box
 from shapely.ops import transform as shapely_transform
 from pyproj import Transformer
 
-ASPEN_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data/aspen")
+from gb_paths import mountains_root
+
+ASPEN_DIR = mountains_root() / "aspen"
 TILES_DIR = ASPEN_DIR / "usgs_1m_tiles"
 POLYGON_PATH = ASPEN_DIR / "polygon.json"
 OUTPUT_PATH = ASPEN_DIR / "extracted_dem.tif"

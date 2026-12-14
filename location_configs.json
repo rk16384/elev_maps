@@ -486,7 +486,7 @@
             }
         },
         "route_config": {
-            "gpx_path": "/Volumes/sandisk1/data_cache/St. George Marathon/St. George Marathon.gpx",
+            "gpx_path": "/Volumes/sandisk1/gradientbounds/maps/St. George Marathon/St. George Marathon.gpx",
             "color": [205, 95, 30],
             "outline_color": [255, 255, 255],
             "line_width_px": 24,
@@ -627,7 +627,7 @@
             }
         },
         "route_config": {
-            "gpx_path": "/Volumes/sandisk1/data_cache/BigCottonwoodMarathon/Marathon.gpx",
+            "gpx_path": "/Volumes/sandisk1/gradientbounds/maps/BigCottonwoodMarathon/Marathon.gpx",
             "color": [205, 95, 30],
             "outline_color": [255, 255, 255],
             "line_width_px": 24,

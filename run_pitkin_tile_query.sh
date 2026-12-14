@@ -4,13 +4,13 @@
 # Exact commands (from repo root):
 #
 #   chmod +x run_pitkin_tile_query.sh
-#   ./run_pitkin_tile_query.sh mountain_mesh_data/aspen/polygon.json
+#   ./run_pitkin_tile_query.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json
 #
-#   ./run_pitkin_tile_query.sh mountain_mesh_data/aspen/polygon.json --csv pitkin_tiles.csv
+#   ./run_pitkin_tile_query.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json --csv pitkin_tiles.csv
 #
-#   ./run_pitkin_tile_query.sh mountain_mesh_data/aspen/polygon.json --use-mapserver
+#   ./run_pitkin_tile_query.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json --use-mapserver
 #
-#   ./run_pitkin_tile_query.sh mountain_mesh_data/aspen/polygon.json --names-only
+#   ./run_pitkin_tile_query.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json --names-only
 #
 # Requires: conda env "rvt_env" (or set CONDA_ENV). Dependencies: python, requests, pyproj, shapely
 #

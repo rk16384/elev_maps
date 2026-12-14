@@ -141,7 +141,8 @@ def main():
     imperial = not a.metric
 
     Image.MAX_IMAGE_PIXELS = None
-    cache = Path(a.base_dir) / "data_cache" / a.location
+    from gb_paths import maps_root, outputs_dir
+    cache = maps_root(a.base_dir) / a.location
     meta = json.loads((cache / f"{a.location}_print_meta.json").read_text())
     if a.hillshade:
         hs = Image.open(a.hillshade).convert("RGBA")
@@ -324,9 +325,11 @@ def main():
         print(f"  warning: logo not found: {a.logo}")
 
     tag = a.size.lower()
-    out_png = cache / f"tmb_poster_{tag}.png"
+    out_dir = outputs_dir(cache)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / f"print_{a.location}_{tag}.png"
     poster.save(out_png, dpi=(a.dpi, a.dpi))
-    poster.save(cache / f"tmb_poster_{tag}.pdf", resolution=a.dpi)
+    poster.save(out_png.with_suffix(".pdf"), resolution=a.dpi)
     (cache / "tmb_segments.json").write_text(json.dumps(segs, indent=2))
     print(f"Saved {out_png} (+ .pdf)")
 

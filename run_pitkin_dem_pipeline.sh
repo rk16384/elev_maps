@@ -2,14 +2,14 @@
 # Wrapper for pitkin_dem_pipeline.py (LAS download + 1 m DEM + optional merge).
 #
 # Test with one tile:
-#   ./run_pitkin_dem_pipeline.sh mountain_mesh_data/aspen/polygon.json \\
-#     --output-dir mountain_mesh_data/aspen/pitkin_work --max-tiles 1 \\
-#     --merge mountain_mesh_data/aspen/extracted_dem_pitkin.tif
+#   ./run_pitkin_dem_pipeline.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json \\
+#     --output-dir /Volumes/sandisk1/gradientbounds/mountains/aspen/pitkin_work --max-tiles 1 \\
+#     --merge /Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_pitkin.tif
 #
 # Full AOI (many GB of LAS — use only if you mean it):
-#   ./run_pitkin_dem_pipeline.sh mountain_mesh_data/aspen/polygon.json \\
-#     --output-dir mountain_mesh_data/aspen/pitkin_work \\
-#     --merge mountain_mesh_data/aspen/extracted_dem_pitkin.tif
+#   ./run_pitkin_dem_pipeline.sh /Volumes/sandisk1/gradientbounds/mountains/aspen/polygon.json \\
+#     --output-dir /Volumes/sandisk1/gradientbounds/mountains/aspen/pitkin_work \\
+#     --merge /Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_pitkin.tif
 #
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

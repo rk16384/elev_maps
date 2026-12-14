@@ -110,8 +110,8 @@ class WaterLayerExplorer:
         print(f"Fetching data for {self.location_name}...")
         
         # Get state boundary
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        cache_root = os.path.join(base_dir, "data_cache")
+        from gb_paths import maps_shared_dir
+        cache_root = str(maps_shared_dir())
         state_layer = StateBoundaryLayer(cache_dir=cache_root, location_name=self.location_name.lower())
         
         # Get the state polygon

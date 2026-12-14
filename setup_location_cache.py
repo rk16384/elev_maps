@@ -67,7 +67,8 @@ def main() -> int:
     parser.add_argument("--base-dir", default="/Volumes/sandisk1")
     args = parser.parse_args()
 
-    cache_root = Path(args.base_dir) / "data_cache"
+    from gb_paths import maps_root
+    cache_root = maps_root(args.base_dir)
     src_dir = cache_root / args.source
     dst_dir = cache_root / args.dest
 

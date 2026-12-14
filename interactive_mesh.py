@@ -5,8 +5,8 @@ Usage:
     python interactive_mesh.py <location_name>
     python interactive_mesh.py <location_name> --auto-accept
     
-    First, create a folder: /Volumes/sandisk1/data_cache/mountain_mesh_data/<location_name>/
-    Then paste your GeoJSON polygon into: /Volumes/sandisk1/data_cache/mountain_mesh_data/<location_name>/polygon.json
+    First, create a folder: /Volumes/sandisk1/gradientbounds/mountains/<location_name>/
+    Then paste your GeoJSON polygon into: /Volumes/sandisk1/gradientbounds/mountains/<location_name>/polygon.json
     
 Controls:
     - Use mouse to rotate/pan/zoom the view
@@ -45,7 +45,9 @@ def _dem_invalid_to_nan(arr: np.ndarray, nodata: float | int | None) -> None:
 
 
 # Base directory for all location data
-BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+from gb_paths import mountains_root
+
+BASE_DIR = mountains_root()
 
 
 def resolve_dem_path(location_dir: Path) -> Path:
@@ -1460,8 +1462,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Example:
-    1. Create folder: /Volumes/sandisk1/data_cache/mountain_mesh_data/my_mountain/
-    2. Paste GeoJSON polygon into: /Volumes/sandisk1/data_cache/mountain_mesh_data/my_mountain/polygon.json
+    1. Create folder: /Volumes/sandisk1/gradientbounds/mountains/my_mountain/
+    2. Paste GeoJSON polygon into: /Volumes/sandisk1/gradientbounds/mountains/my_mountain/polygon.json
     3. Run: python interactive_mesh.py my_mountain
         """
     )
@@ -1469,7 +1471,7 @@ Example:
         "location_name",
         nargs="?",
         default="mt-rainier",
-        help="Name of the location folder inside /Volumes/sandisk1/data_cache/mountain_mesh_data/ (default: brighton)",
+        help="Name of the location folder inside /Volumes/sandisk1/gradientbounds/mountains/ (default: brighton)",
     )
     parser.add_argument(
         "method",
@@ -1503,7 +1505,7 @@ Example:
         metavar="ABSOLUTE_PATH",
         help=(
             "Full absolute path to any DEM GeoTIFF, regardless of the location folder "
-            "(e.g. /Volumes/sandisk1/data_cache/mountain_mesh_data/aspen/extracted_dem_denoised.tif). "
+            "(e.g. /Volumes/sandisk1/gradientbounds/mountains/aspen/extracted_dem_denoised.tif). "
             "Takes precedence over --dem-file and mesh_settings dem_filename."
         ),
     )

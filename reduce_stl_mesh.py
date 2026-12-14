@@ -4,7 +4,7 @@ Reduce STL mesh resolution by decimation and save a new STL.
 
 Examples:
     python reduce_stl_mesh.py \
-      /Volumes/sandisk1/data_cache/mountain_mesh_data/big-sky/terrain_mesh_20260224_183343.stl
+      /Volumes/sandisk1/gradientbounds/mountains/big-sky/terrain_mesh_20260224_183343.stl
 
     python reduce_stl_mesh.py input.stl --reduction 0.85
     python reduce_stl_mesh.py input.stl --target-faces 150000 --output low_res.stl

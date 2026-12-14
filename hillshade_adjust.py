@@ -5,7 +5,7 @@ Runs at the end of maps_main.py, or on its own. Adjusts the terrain only;
 the GPX route is kept on a separate layer and composited on top afterwards,
 so the line and mile markers keep their colors.
 
-Files in data_cache/<location>/ (written by maps_main.py):
+Files in gradientbounds/maps/<location>/ (written by maps_main.py):
     <location>_print_hillshade_base.png  terrain, unadjusted, no route
     <location>_print_route.png           route + markers on transparent (optional)
     <location>_hillshade_adjust.json     saved brightness / contrast
@@ -37,7 +37,7 @@ import numpy as np
 from PIL import Image, ImageEnhance
 
 
-DEFAULT_BASE_DIR = Path("/Volumes/sandisk1")
+from gb_paths import DEFAULT_BASE_DIR, maps_root
 
 
 def load_adjustment_settings(settings_path: Path) -> dict[str, Any]:
@@ -322,7 +322,7 @@ def main() -> int:
     args = parser.parse_args()
     
     base_dir = Path(args.base_dir)
-    cache_dir = base_dir / "data_cache" / args.location
+    cache_dir = maps_root(base_dir) / args.location
     settings_path = cache_dir / f"{args.location}_hillshade_adjust.json"
     
     if not cache_dir.exists():

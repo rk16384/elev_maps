@@ -24,7 +24,7 @@ BLENDER_PATH = "/Applications/Blender.app/Contents/MacOS/Blender"
 RENDER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blender_clay_render.py")
 
 CONFIG = {
-    "dem_path": "/Volumes/sandisk1/data_cache/mountain_mesh_data/glacier-peak/extracted_dem.tif",
+    "dem_path": "/Volumes/sandisk1/gradientbounds/mountains/glacier-peak/extracted_dem.tif",
     "output_dir": "./blender_output",
 
     # Light settings

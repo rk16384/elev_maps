@@ -49,7 +49,7 @@ from print_layout_editor import (
 )
 
 
-DEFAULT_BASE_DIR = Path("/Volumes/sandisk1")
+from gb_paths import DEFAULT_BASE_DIR, maps_root, outputs_dir, print_filename
 DEFAULTS_PATH = Path(__file__).resolve().parent / "print_layout_maps_defaults.json"
 
 SIZE_ORDER = ["6x4", "7x5", "10x8", "14x11", "18x12", "18x24", "20x30", "24x32", "30x20"]
@@ -303,7 +303,7 @@ def run_batch(
         logo_img = load_logo(cfg)
         result = compose_print(placement, cfg, title, subtitle, logo_img)
         
-        out_path = output_dir / f"print_{location}_{size_key}.png"
+        out_path = output_dir / print_filename(location, size_key)
         dpi = int(cfg.get("dpi", 300))
         result.save(out_path, dpi=(dpi, dpi))
         print(f"Saved: {out_path.name} ({result.size[0]}x{result.size[1]})")
@@ -591,7 +591,7 @@ def run_editor(
             cfg = configs[size_key]
             logo_img = get_logo(cfg)
             result = compose_print(full_placement_now(), cfg, title, subtitle, logo_img)
-            out_path = output_dir / f"print_{location}_{size_key}.png"
+            out_path = output_dir / print_filename(location, size_key)
             dpi = int(cfg.get("dpi", 300))
             result.save(out_path, dpi=(dpi, dpi))
             print(f"Saved: {out_path.name} ({result.size[0]}x{result.size[1]})")
@@ -833,8 +833,8 @@ def main() -> int:
     args = parser.parse_args()
     
     base_dir = Path(args.base_dir)
-    cache_dir = base_dir / "data_cache" / args.location
-    output_dir = base_dir / "output" / args.location
+    cache_dir = maps_root(base_dir) / args.location
+    output_dir = outputs_dir(cache_dir)
     settings_path = cache_dir / f"{args.location}_print_layout_settings.json"
     
     if not cache_dir.exists():
