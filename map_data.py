@@ -83,6 +83,7 @@ class MapData:
     shadow_img: Optional[Image.Image] = field(init=False, default=None)
     shadow_offsets: Optional[Tuple[int, int]] = field(init=False, default=None)
     map_image: Optional[Image.Image] = field(init=False, default=None)
+    route_overlay: Optional[Image.Image] = field(init=False, default=None)  # GPX route on a transparent layer
 
     # Cache settings
     use_cache_dem: bool = True
@@ -146,6 +147,10 @@ class MapData:
         if isinstance(self.hillshade_config['water_color'], list):
             self.hillshade_config['water_color'] = tuple(self.hillshade_config['water_color'])
 
+
+    def geographic_name(self) -> str:
+        """Name used for state boundary / geodata lookup (may differ from cache folder name)."""
+        return self.location_config.get("state_name", self.location_name)
 
     def _prepare_geometry(self):
         """Load data from location config"""
@@ -322,9 +327,10 @@ class MapData:
         """
         cache_root = os.path.join(self.base_dir, "data_cache")
         state_layer = StateBoundaryLayer(cache_dir=cache_root, location_name=self.location_name.lower())
+        geo_name = self.geographic_name()
         
         # Always get the full state polygon first for consistent cache paths
-        full_state_polygon = state_layer.get_state_polygon(self.location_name, land_only=False)
+        full_state_polygon = state_layer.get_state_polygon(geo_name, land_only=False)
         cache_bbox = full_state_polygon.bounds  # Use unclipped bounds for cache
         
         if clip_to_shoreline:
@@ -336,12 +342,12 @@ class MapData:
             
             # Get the state polygon clipped to shoreline
             state_polygon = state_layer.get_state_polygon_shoreline_clipped(
-                self.location_name, 
+                geo_name,
                 great_lakes_gdf=great_lakes_gdf
             )
         else:
             # Use the original method (Natural Earth land data or political boundary)
-            state_polygon = state_layer.get_state_polygon(self.location_name, land_only=land_only)
+            state_polygon = state_layer.get_state_polygon(geo_name, land_only=land_only)
         
         bbox = full_state_polygon.bounds  # Use full bounds for DEM fetching too
         return state_polygon, bbox, state_layer, cache_bbox

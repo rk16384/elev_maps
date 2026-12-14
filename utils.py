@@ -204,15 +204,19 @@ def create_extrusion_shadow(
 
     max_shadow_len = (max_z * scale) / tan_theta
 
-    width_buffer = dem_width * 0.03
+    width_buffer = dem_width * 0.07
     if max_z > 0:
         scale = width_buffer * tan_theta / max_z * 1
     else:
         scale = 0 # Avoid division by zero if map is flat
 
     # Calculate padding and final canvas size
-    # Ensure we have enough space for the print margin plus shadow padding
-    shadow_padding = math.ceil(width_buffer) + 2
+    # Ensure we have enough space for the print margin plus the shadow extent
+    # AND the Gaussian blur tail. Without ~3*sigma of headroom the blurred
+    # shadow is still gray when it reaches the canvas edge, which clips it to a
+    # hard "snap to white" line instead of fading out smoothly.
+    blur_headroom = math.ceil(blur_radius * 4) if blur_radius > 0 else 0
+    shadow_padding = math.ceil(width_buffer) + blur_headroom + max(4, downsample_factor)
     total_padding = max(shadow_padding, print_margin_pixels)
     
     canvas_width = dem_width + total_padding * 2

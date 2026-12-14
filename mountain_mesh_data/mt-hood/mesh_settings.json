@@ -1,9 +1,9 @@
 {
   "shadow_settings": {
     "offset_x": 175,
-    "offset_y": 221,
-    "blur_radius": 46.03658536585366,
-    "shadow_gray": 159
+    "offset_y": 255,
+    "blur_radius": 52.59938837920489,
+    "shadow_gray": 172
   },
   "dem_path": "/Users/ryankuhn/Documents/python_projects/elev_maps/mountain_mesh_data/mt-hood/extracted_dem.tif",
   "parameters": {

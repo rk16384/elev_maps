@@ -1,6 +1,6 @@
-python ../interactive_mesh.py cayambe radius
-python ../interactive_mesh.py chimborazo radius
-python ../interactive_mesh.py cotopaxi radius
+python ../interactive_mesh.py cayambe radius --dem-provider opentopography --dem-dataset COP30
+python ../interactive_mesh.py chimborazo radius --dem-provider opentopography --dem-dataset COP30
+python ../interactive_mesh.py cotopaxi radius --dem-provider opentopography --dem-dataset COP30
 
 # python ../interactive_mesh.py glacier-peak radius
 # python ../interactive_mesh.py mt-baker radius

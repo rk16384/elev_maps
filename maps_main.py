@@ -1,4 +1,6 @@
+import json
 import os
+from pathlib import Path
 from shapely.geometry import Polygon
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter, ImageOps
@@ -16,6 +18,7 @@ from rvt import vis as rvt_vis
 from scipy.ndimage import gaussian_filter
 from rasterio.fill import fillnodata
 from rasterio.features import rasterize
+import time as time
 
 def create_debug_grid_image(hillshade_img, tiles, dem_crs, dem_transform):
     """
@@ -52,6 +55,175 @@ def create_debug_grid_image(hillshade_img, tiles, dem_crs, dem_transform):
         draw.text((min(px_minx, px_maxx) + 10, min(px_miny, px_maxy) + 10), str(i + 1), fill='red', font=font)
 
     return grid_img
+
+
+def load_gpx_track(gpx_path: str) -> list:
+    """Parse a GPX file into an ordered list of ``(lon, lat)`` WGS84 tuples.
+
+    Reads track points (``<trkpt>``) in document order across all tracks and
+    segments; falls back to route points (``<rtept>``) then waypoints
+    (``<wpt>``) if no track is present. Namespace-agnostic so it works with GPX
+    from any exporter (Garmin, Strava, etc.).
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(gpx_path).getroot()
+
+    def _tag(el):
+        return el.tag.rsplit('}', 1)[-1]
+
+    for kind in ("trkpt", "rtept", "wpt"):
+        pts = [
+            (float(el.get("lon")), float(el.get("lat")))
+            for el in root.iter()
+            if _tag(el) == kind and el.get("lat") is not None and el.get("lon") is not None
+        ]
+        if pts:
+            return pts
+    return []
+
+
+def draw_route_on_hillshade(hillshade_img, route_lonlat, dem_data,
+                            color=(220, 30, 30), width=None, opacity=255,
+                            outline_color=(255, 255, 255), outline_width=None,
+                            mile_markers=None):
+    """Draw a georeferenced route polyline onto a hillshade image.
+
+    ``route_lonlat`` is a list of WGS84 ``(lon, lat)`` points. They are
+    reprojected to the DEM's CRS and then mapped to pixels using a direct
+    linear interpolation from the DEM's spatial bounds to the hillshade's pixel
+    dimensions. This approach is more robust than relying on the DEM's affine
+    transform, which can drift slightly from the hillshade after downsampling
+    or caching.
+
+    An optional lighter outline is drawn underneath the colored line so the route
+    stays legible over both bright and shadowed terrain. Returns an RGBA image.
+    """
+    from pyproj import Transformer
+
+    if not route_lonlat or len(route_lonlat) < 2:
+        return hillshade_img
+
+    base = hillshade_img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Get the spatial bounds and image dimensions
+    left, bottom, right, top = dem_data.rio.bounds()
+    img_w, img_h = base.size  # PIL size is (width, height)
+
+    # Transform from WGS84 to DEM CRS, then linearly interpolate to pixels
+    # This avoids relying on the DEM's affine transform which may not match
+    # the hillshade dimensions exactly after downsampling/caching.
+    transformer = Transformer.from_crs("EPSG:4326", dem_data.rio.crs.to_wkt(), always_xy=True)
+
+    pixels = []
+    for lon, lat in route_lonlat:
+        mx, my = transformer.transform(lon, lat)
+        # Linear interpolation: world coords -> pixel coords
+        # X: left->0, right->img_w
+        # Y: top->0, bottom->img_h (image origin is top-left)
+        px = (mx - left) / (right - left) * img_w
+        py = (top - my) / (top - bottom) * img_h
+        pixels.append((px, py))
+
+    if width is None:
+        # Scale line weight to the image so it survives the print downscale.
+        width = max(3, round(max(base.size) / 900))
+    if outline_width is None:
+        outline_width = width + max(2, round(width * 0.6))
+
+    def _stroke(w, rgba):
+        draw.line(pixels, fill=rgba, width=w, joint="curve")
+        r = w / 2.0
+        for x, y in (pixels[0], pixels[-1]):
+            draw.ellipse([x - r, y - r, x + r, y + r], fill=rgba)
+
+    if outline_color is not None and outline_width > width:
+        oc = (int(outline_color[0]), int(outline_color[1]), int(outline_color[2]), int(opacity))
+        _stroke(outline_width, oc)
+    line_rgba = (int(color[0]), int(color[1]), int(color[2]), int(opacity))
+    _stroke(width, line_rgba)
+
+    if mile_markers:
+        _draw_mile_markers(draw, route_lonlat, pixels, mile_markers, color, width)
+
+    return Image.alpha_composite(base, overlay)
+
+
+def _draw_mile_markers(draw, route_lonlat, pixels, cfg, line_color, line_width):
+    """Draw numbered circles at each mile along the route.
+
+    ``cfg`` may be ``True`` or a dict with optional keys:
+      total_miles  - scale GPS distance so the route measures exactly this
+                     (e.g. 26.2 for a marathon); omit to use raw GPS distance
+      radius_px    - circle radius (default scales with line width)
+      skip         - list of mile numbers to omit (default: the last whole
+                     mile if it falls within 0.5 mi of the finish)
+      fill / text_color / outline_color - RGB lists
+      miles        - explicit list of distances to mark instead of every mile
+      start_color  - RGB list; if set, draws a plain dot of this color at the start
+    The finish gets a marker labelled with the total distance (e.g. "26.2").
+    """
+    from pyproj import Geod
+
+    cfg = cfg if isinstance(cfg, dict) else {}
+    geod = Geod(ellps="WGS84")
+    cum = [0.0]
+    for (lo1, la1), (lo2, la2) in zip(route_lonlat[:-1], route_lonlat[1:]):
+        cum.append(cum[-1] + geod.inv(lo1, la1, lo2, la2)[2] / 1609.344)
+    raw_total = cum[-1]
+    total = float(cfg.get("total_miles", raw_total))
+    scale = total / raw_total if raw_total > 0 else 1.0
+    cum = [c * scale for c in cum]
+    print(f"Route GPS length {raw_total:.2f} mi; mile markers scaled to {total:.2f} mi")
+
+    skip = set(cfg.get("skip", [m for m in [int(total)] if total - int(total) < 0.5 and int(total) > 0]))
+    radius = cfg.get("radius_px") or max(14, round(line_width * 2.2))
+    fill = tuple(cfg.get("fill", line_color))
+    text_color = tuple(cfg.get("text_color", [255, 255, 255]))
+    ring = tuple(cfg.get("outline_color", [255, 255, 255]))
+    ring_w = max(2, round(radius * 0.14))
+
+    def _font(size):
+        for path in ("/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                     "/System/Library/Fonts/Supplemental/Arial.ttf"):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+        return ImageFont.load_default()
+
+    def _point_at(d):
+        i = int(np.searchsorted(cum, d))
+        i = min(max(i, 1), len(cum) - 1)
+        seg = cum[i] - cum[i - 1]
+        t = (d - cum[i - 1]) / seg if seg > 0 else 0.0
+        (x1, y1), (x2, y2) = pixels[i - 1], pixels[i]
+        return x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+
+    start_r = radius * 0.8  # start dot and finish marker share this size
+    start = cfg.get("start_color")
+    if start:
+        x, y = pixels[0]
+        r = start_r
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=tuple(start) + (255,),
+                     outline=ring + (255,), width=ring_w)
+
+    if "miles" in cfg:  # explicit list, e.g. [13.1] for a half-marathon marker
+        markers = [(float(m), f"{float(m):g}") for m in cfg["miles"] if 0 < float(m) < total]
+    else:
+        markers = [(m, str(m)) for m in range(1, int(total) + 1) if m not in skip and m < total]
+    markers.append((total, f"{total:g}"))
+
+    for d, label in markers:
+        x, y = _point_at(d)
+        r = start_r if d == total else radius * (1.25 if "." in label else 1.0)
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=fill + (255,),
+                     outline=ring + (255,), width=ring_w)
+        size = int(r * (1.1 if len(label) == 1 else 0.95 if len(label) == 2 else 0.72))
+        draw.text((x, y), label, font=_font(size), fill=text_color + (255,), anchor="mm")
+
 
 def rvt_combo_save(hillshade_data, filename):
     if hillshade_data.max() == hillshade_data.min():
@@ -165,8 +337,6 @@ def interpolate_dem_nodata(dem_data, location_polygon, max_search_distance=1000)
         
         # Identify NaN pixels inside the boundary that need filling
         interior_nan_mask = (boundary_mask == 1) & np.isnan(dem_values)
-        # save interior_nan_mask to image
-        save_to_image(interior_nan_mask, 'interior_nan_mask_debug', map_data)
         interior_nan_count = interior_nan_mask.sum()
         print(f"  NaN pixels inside boundary: {interior_nan_count:,}")
         
@@ -237,6 +407,380 @@ try:
     import mitsuba as mi
 except ImportError:
     mi = None
+
+
+def _detect_system_ram_gb() -> float:
+    """Total physical RAM in GiB. Portable across macOS/Linux; falls back to 16."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024 ** 3)
+    except (ValueError, AttributeError, OSError):
+        return 16.0
+
+
+def _available_render_memory_gb(blender_cfg: dict) -> float:
+    """Estimate RAM (GiB) the Blender subprocess may safely use for its peak.
+
+    On Apple Silicon the CPU and GPU share one memory pool and this parent
+    process stays resident while Blender runs, so the budget is:
+
+        total RAM  -  what we hold resident (RSS)  -  OS headroom
+
+    We deliberately do NOT use psutil's ``available`` figure: on macOS most of
+    the shortfall after loading a large DEM and writing debug rasters is
+    *reclaimable* file cache, which the kernel evicts the moment Cycles asks for
+    memory. Bounding by ``available`` therefore massively under-sizes the render
+    (e.g. clamping a 48 Mpx render down to 14 Mpx). Subtracting our own RSS
+    instead adapts to how much the pipeline is genuinely holding while leaving a
+    fixed cushion for the OS and other apps.
+
+    Config knobs (under ``blender_config``):
+      - ``os_headroom_gb``   (default 4.0): cushion left for OS + other apps.
+      - ``ram_reserve_gb``   (default 7.0): used only in the no-psutil fallback.
+      - ``max_render_mem_gb``: optional hard cap on the returned budget.
+
+    Result is clamped to ``[2 GB, total RAM]``.
+    """
+    total_gb = _detect_system_ram_gb()
+    os_headroom = float(blender_cfg.get("os_headroom_gb", 4.0))
+    try:
+        import gc
+        import psutil
+
+        gc.collect()
+        rss_gb = psutil.Process().memory_info().rss / (1024 ** 3)
+        usable = total_gb - rss_gb - os_headroom
+        source = (f"total {total_gb:.0f} GB - our RSS {rss_gb:.1f} GB "
+                  f"- OS headroom {os_headroom:.1f} GB")
+    except Exception:
+        reserve_gb = float(blender_cfg.get("ram_reserve_gb", 7.0))
+        usable = total_gb - reserve_gb
+        source = f"static {total_gb:.0f} GB - {reserve_gb:.0f} GB reserve"
+
+    max_cap = blender_cfg.get("max_render_mem_gb")
+    if max_cap is not None:
+        usable = min(usable, float(max_cap))
+
+    usable = max(2.0, min(usable, total_gb))
+    print(f"  Render memory budget source: {source} -> {usable:.1f} GB usable")
+    return float(usable)
+
+
+# Viewing-distance quality tiers for print-size guidance, keyed by DPI.
+# 300 dpi = fine-art / handheld viewing; 180 dpi = recommended max for framed
+# wall art; 120 dpi = large poster viewed from a distance.
+_PRINT_QUALITY_TIERS = {
+    "fine_art_300dpi": 300,
+    "recommended_180dpi": 180,
+    "poster_120dpi": 120,
+}
+
+
+def _recommend_print_size(px_w: int, px_h: int) -> dict:
+    """Recommended print dimensions (inches) for a rendered pixel size.
+
+    The rendered clay image is smooth-shaded relief, so its printable size is
+    governed by its own pixel dimensions. Returns, per quality tier, the largest
+    print that still meets that tier's DPI.
+    """
+    tiers = {}
+    for name, dpi in _PRINT_QUALITY_TIERS.items():
+        tiers[name] = {
+            "dpi": dpi,
+            "width_in": round(px_w / dpi, 1),
+            "height_in": round(px_h / dpi, 1),
+        }
+    return {
+        "render_pixels": {"width": int(px_w), "height": int(px_h),
+                          "megapixels": round(px_w * px_h / 1e6, 1)},
+        "tiers": tiers,
+    }
+
+
+def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) -> np.ndarray:
+    """Render a clay/plaster hillshade using Blender Cycles.
+
+    Returns an HxWx3 uint8 RGB numpy array matching the DEM dimensions.
+    """
+    import json
+    import re
+    import subprocess
+
+    BLENDER_PATH = "/Applications/Blender.app/Contents/MacOS/Blender"
+    RENDER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blender_clay_render.py")
+
+    blender_cfg = hillshade_config.get("blender_config", {})
+
+    dem_values = dem_data.values.squeeze().astype(np.float32)
+    h, w = dem_values.shape
+    print(f"  DEM shape: {h} x {w} ({h * w / 1e6:.1f} Mpx)")
+
+    nan_mask = np.isnan(dem_values) | (dem_values < -9000)
+    if nan_mask.any():
+        valid = dem_values[~nan_mask]
+        fill_val = float(np.nanmedian(valid)) if valid.size > 0 else 0.0
+        dem_values[nan_mask] = fill_val
+
+    vertical_exag = hillshade_config.get("vertical_exaggeration", 2.0)
+    dem_values = dem_values * vertical_exag
+
+    aspect_ratio_src = h / w  # rows / cols
+
+    # --- Memory budget --------------------------------------------------------
+    # Apple Silicon shares one unified memory pool between CPU and GPU, and this
+    # parent process (DEM, masks, water) stays resident while Blender runs. Size
+    # the mesh and render so their combined peak stays well under available RAM;
+    # otherwise the OS OOM-kills Blender (exit -9) or Cycles fails to allocate
+    # (exit 1). We budget off *live* free memory so the render grows to fill
+    # whatever headroom exists (biggest safe image) instead of a fixed guess.
+    ram_gb = _detect_system_ram_gb()
+    usable_gb = _available_render_memory_gb(blender_cfg)
+    # Empirical peak cost: ~0.9 KB per source mesh vertex (Blender mesh + Cycles
+    # triangulation + BVH); ~80 B per output pixel (film + OpenImageDenoise).
+    mesh_vertex_budget = int(usable_gb * 0.5 * (1024 ** 3) / 900)
+    render_pixel_budget = int(usable_gb * 0.4 * (1024 ** 3) / 80)
+    print(f"  System RAM: {ram_gb:.0f} GB | usable for Blender: ~{usable_gb:.1f} GB")
+    print(f"  Budgets -> mesh: {mesh_vertex_budget / 1e6:.1f}M verts, "
+          f"render: {render_pixel_budget / 1e6:.0f} Mpx")
+
+    # --- Target render resolution from print/DPI requirement ------------------
+    target_dpi = blender_cfg.get("target_dpi", 300)
+    print_long_in = blender_cfg.get("target_print_long_in", 30.0)
+    if "render_resolution_x" in blender_cfg:
+        render_w = int(blender_cfg["render_resolution_x"])
+        render_h = int(blender_cfg.get("render_resolution_y", round(render_w * aspect_ratio_src)))
+    elif w >= h:
+        render_w = int(round(target_dpi * print_long_in))
+        render_h = int(round(render_w * aspect_ratio_src))
+    else:
+        render_h = int(round(target_dpi * print_long_in))
+        render_w = int(round(render_h / aspect_ratio_src))
+    print(f"  Requested render: {render_w} x {render_h} "
+          f"({render_w * render_h / 1e6:.1f} Mpx) @ {target_dpi} dpi over {print_long_in}in")
+
+    # The source DEM is the ceiling on real detail (the mesh never upsamples it),
+    # so rendering more pixels than the DEM only supersamples and is then discarded
+    # by the final resize-to-DEM. Cap the auto-sized render to the DEM footprint.
+    if "render_resolution_x" not in blender_cfg and render_w * render_h > w * h:
+        s = ((w * h) / (render_w * render_h)) ** 0.5
+        render_w = max(1, int(render_w * s))
+        render_h = max(1, int(render_h * s))
+        print(f"  Capped render to DEM resolution: {render_w} x {render_h} "
+              f"({render_w * render_h / 1e6:.1f} Mpx)")
+
+    if render_w * render_h > render_pixel_budget:
+        s = (render_pixel_budget / (render_w * render_h)) ** 0.5
+        render_w = max(1, int(render_w * s))
+        render_h = max(1, int(render_h * s))
+        eff_dpi = max(render_w, render_h) / print_long_in
+        print(f"  Render exceeds budget; clamped to {render_w} x {render_h} "
+              f"({render_w * render_h / 1e6:.1f} Mpx, ~{eff_dpi:.0f} dpi)")
+
+    # --- Mesh resolution: minimum necessary -----------------------------------
+    # The relief is smooth-shaded, so mesh density never needs to exceed the output
+    # resolution. Cap to the render size, an optional explicit max_mesh_dimension,
+    # and the vertex budget; then downsample the DEM to exactly that size -- the
+    # minimum DEM needed to feed the mesh.
+    mesh_w, mesh_h = render_w, render_h
+    max_mesh_dim = blender_cfg.get("max_mesh_dimension")
+    if max_mesh_dim is not None and max(mesh_w, mesh_h) > max_mesh_dim:
+        s = max_mesh_dim / max(mesh_w, mesh_h)
+        mesh_w, mesh_h = int(mesh_w * s), int(mesh_h * s)
+    pad_overhead = 1.21  # 5% edge padding on both sides => (1.1)^2
+    if mesh_w * mesh_h * pad_overhead > mesh_vertex_budget:
+        s = (mesh_vertex_budget / (mesh_w * mesh_h * pad_overhead)) ** 0.5
+        mesh_w, mesh_h = int(mesh_w * s), int(mesh_h * s)
+    mesh_w, mesh_h = min(mesh_w, w), min(mesh_h, h)  # never upsample the source DEM
+
+    if (mesh_h, mesh_w) != (h, w):
+        from scipy.ndimage import zoom as scipy_zoom
+
+        dem_values = scipy_zoom(dem_values, (mesh_h / h, mesh_w / w), order=1)
+        print(f"  Downsampled DEM/mesh: ({h},{w}) -> {dem_values.shape} "
+              f"({dem_values.shape[0] * dem_values.shape[1] / 1e6:.2f}M verts)")
+
+    elev_min = float(np.nanmin(dem_values))
+    elev_max = float(np.nanmax(dem_values))
+    elev_range = elev_max - elev_min
+    if elev_range == 0:
+        heightmap = np.zeros_like(dem_values)
+    else:
+        heightmap = (dem_values - elev_min) / elev_range
+
+    mesh_h, mesh_w = heightmap.shape
+    aspect_ratio = mesh_h / mesh_w
+
+    pad_frac = 0.05
+    pad_h = max(1, int(mesh_h * pad_frac))
+    pad_w = max(1, int(mesh_w * pad_frac))
+    heightmap = np.pad(heightmap, ((pad_h, pad_h), (pad_w, pad_w)), mode="edge")
+    padded_h, padded_w = heightmap.shape
+    print(f"  Padded heightmap: {mesh_h}x{mesh_w} -> {padded_h}x{padded_w} (pad {pad_h},{pad_w})")
+
+    blender_output_dir = os.path.join(output_dir, "_blender_work")
+    os.makedirs(blender_output_dir, exist_ok=True)
+
+    heightmap_path = os.path.join(blender_output_dir, "_heightmap.npy")
+    np.save(heightmap_path, heightmap)
+
+    render_config = {
+        "output_dir": blender_output_dir,
+        "heightmap_path": os.path.abspath(heightmap_path),
+        "sun_azimuth": float(hillshade_config.get("sun_azimuth", 315)),
+        "sun_elevation": float(hillshade_config.get("sun_altitude", 30)),
+        "sun_intensity": blender_cfg.get("sun_intensity", 4.0),
+        "sun_angle": blender_cfg.get("sun_angle", 8.0),
+        "ambient_strength": blender_cfg.get("ambient_strength", 0.20),
+        "base_color": blender_cfg.get("base_color", [0.85, 0.85, 0.85]),
+        "roughness": blender_cfg.get("roughness", 0.8),
+        "subsurface": blender_cfg.get("subsurface", 0.05),
+        "z_scale": blender_cfg.get("z_scale", 0.25),
+        "render_samples": blender_cfg.get("render_samples", 128),
+        "use_denoiser": blender_cfg.get("use_denoiser", True),
+        "render_resolution_x": render_w,
+        "render_resolution_y": render_h,
+        "tile_size": blender_cfg.get("tile_size", 2048),
+        "save_grayscale": blender_cfg.get("save_grayscale", False),
+        "padding": {
+            "original_h": mesh_h,
+            "original_w": mesh_w,
+            "pad_h": pad_h,
+            "pad_w": pad_w,
+        },
+        "dem_metadata": {
+            "original_shape": [mesh_h, mesh_w],
+            "elev_min": elev_min,
+            "elev_max": elev_max,
+            "elev_range": elev_range,
+            "aspect_ratio": aspect_ratio,
+        },
+    }
+
+    config_path = os.path.join(blender_output_dir, "_render_config.json")
+    with open(config_path, "w") as f:
+        json.dump(render_config, f, indent=2)
+
+    # The working dir is shared across locations (under output_dir), so a previous
+    # render's output could otherwise be read back if Blender exits 0 without
+    # producing a new image. Delete stale outputs so we only ever read a fresh render.
+    for _stale in ("clay_render_rgb.png", "clay_render_grayscale.png"):
+        _sp = os.path.join(blender_output_dir, _stale)
+        if os.path.exists(_sp):
+            os.remove(_sp)
+
+    render_w = render_config["render_resolution_x"]
+    render_h = render_config["render_resolution_y"]
+    total_pixels = render_w * render_h
+    mesh_verts = padded_h * padded_w
+    render_s = total_pixels * 22.3e-6
+    mesh_s = mesh_verts * 0.76e-6
+    est_s = render_s + mesh_s + 5
+    if est_s < 60:
+        est_str = f"~{est_s:.0f}s"
+    elif est_s < 3600:
+        est_str = f"~{est_s / 60:.0f} min"
+    else:
+        est_str = f"~{est_s / 3600:.1f} hr"
+
+    print(f"  Render resolution: {render_w} x {render_h} ({total_pixels / 1e6:.1f} Mpx)")
+    print(f"  Mesh vertices: {mesh_verts:,}")
+    print(f"  Estimated time: {est_str}")
+
+    cmd = [BLENDER_PATH, "--background", "--python", RENDER_SCRIPT, "--", config_path]
+
+    # Release our own transient buffers so the subprocess inherits maximum free
+    # RAM. The heightmap is already persisted to disk; Blender reads it back.
+    import gc
+
+    del heightmap, dem_values
+    gc.collect()
+
+    t0 = time.time()
+    progress_re = re.compile(r"PROGRESS elapsed=([\d.]+)s")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=1,
+        universal_newlines=True,
+    )
+    for line in proc.stdout:
+        elapsed = time.time() - t0
+        line = line.rstrip()
+        progress_match = progress_re.search(line)
+        if progress_match:
+            render_elapsed = float(progress_match.group(1))
+            print(f"  [{elapsed:6.0f}s] Rendering... {render_elapsed:.0f}s elapsed", flush=True)
+        elif any(
+            k in line
+            for k in [
+                "Building mesh",
+                "Mesh built",
+                "Render completed",
+                "Using GPU",
+                "Heightmap shape",
+                "Z range",
+                "Rendering",
+                "[",
+                "Done",
+            ]
+        ):
+            print(f"  [{elapsed:6.0f}s] {line.strip()}", flush=True)
+
+    proc.wait()
+    elapsed = time.time() - t0
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"Blender exited with code {proc.returncode} after {elapsed:.1f}s")
+
+    print(f"  Blender finished in {elapsed:.1f}s")
+
+    rgb_path = os.path.join(blender_output_dir, "clay_render_rgb.png")
+    if not os.path.exists(rgb_path):
+        raise FileNotFoundError(f"Blender render output not found: {rgb_path}")
+
+    rgb_img = Image.open(rgb_path)
+
+    # No crop: blender_clay_render.setup_camera already frames only the unpadded
+    # area (render_config["padding"]), so the padding never appears in the image.
+    # Cropping again here zoomed the relief ~1.1x and misregistered it vs. the DEM.
+    rw, rh = rgb_img.size
+    print(f"  Render: ({rw},{rh}) (camera framed the unpadded area; no crop needed)")
+
+    # --- Recommended max print size -------------------------------------------
+    # The cropped render is the true resolution of the plaster image; the later
+    # resize-to-DEM adds pixels but no detail. Base the guidance on these pixels.
+    content_w, content_h = rgb_img.size
+    recommendation = _recommend_print_size(content_w, content_h)
+    rec_path = os.path.join(blender_output_dir, "print_recommendation.json")
+    try:
+        with open(rec_path, "w") as f:
+            json.dump(recommendation, f, indent=2)
+    except OSError:
+        rec_path = None
+    rec = recommendation["tiers"]["recommended_180dpi"]
+    fine = recommendation["tiers"]["fine_art_300dpi"]
+    poster = recommendation["tiers"]["poster_120dpi"]
+    print("  " + "-" * 58)
+    print(f"  RENDERED PLASTER RESOLUTION: {content_w} x {content_h} px "
+          f"({recommendation['render_pixels']['megapixels']} Mpx)")
+    print("  RECOMMENDED MAX PRINT SIZE:")
+    print(f"    - Fine art  (300 dpi): {fine['width_in']}\" x {fine['height_in']}\"")
+    print(f"    - Wall art  (180 dpi): {rec['width_in']}\" x {rec['height_in']}\"  <-- recommended")
+    print(f"    - Poster    (120 dpi): {poster['width_in']}\" x {poster['height_in']}\"")
+    if rec_path:
+        print(f"  (saved to {rec_path})")
+    print("  " + "-" * 58)
+
+    result = np.array(rgb_img.convert("RGB")).astype(np.uint8)
+
+    if result.shape[:2] != (h, w):
+        rgb_img_resized = rgb_img.resize((w, h), Image.Resampling.LANCZOS)
+        result = np.array(rgb_img_resized.convert("RGB")).astype(np.uint8)
+        print(f"  Resized render from {rgb_img.size} to ({w}, {h}) to match DEM")
+
+    print(f"  Blender hillshade shape: {result.shape}")
+    return result
 
 
 def create_hillshade(
@@ -312,41 +856,37 @@ def create_hillshade(
             / (hillshade_data.max() - hillshade_data.min())
         ).astype(np.uint8)
 
-    # save hillshade_uint8 as a png
-    Image.fromarray(hillshade_uint8).save("hillshade_uint8.png")
     return hillshade_uint8
-    
-def add_water_to_hillshade(hillshade_uint8, water_mask=None, water_color=70, gaussian_blur_sigma=0):
-       
-    # Check if water color is RGB or grayscale
-    is_rgb_water = isinstance(water_color, tuple) and len(water_color) == 3 
 
-    # Apply water mask if provided
+
+def add_water_to_hillshade(hillshade_uint8, water_mask=None, water_color=70, gaussian_blur_sigma=0):
+    is_rgb_water = isinstance(water_color, tuple) and len(water_color) == 3
+    is_rgb_input = hillshade_uint8.ndim == 3 and hillshade_uint8.shape[2] == 3
+    output_is_rgb = is_rgb_water or is_rgb_input
+
+    if not is_rgb_input and output_is_rgb:
+        hillshade_uint8 = np.stack([hillshade_uint8] * 3, axis=-1)
+
     if water_mask is not None:
-        if is_rgb_water:
-            # Convert hillshade to RGB mode to support colored water
-            hillshade_rgb = np.stack([hillshade_uint8] * 3, axis=-1)
-            # Apply RGB water color
-            hillshade_rgb[water_mask] = water_color
-            hillshade_uint8 = hillshade_rgb
+        if output_is_rgb:
+            water_val = water_color if is_rgb_water else (water_color, water_color, water_color)
+            hillshade_uint8[water_mask] = water_val
         else:
-            # Apply grayscale water color
             hillshade_uint8[water_mask] = water_color
 
-    # Apply Gaussian blur if requested
     if gaussian_blur_sigma > 0:
         from scipy.ndimage import gaussian_filter
-        if is_rgb_water:
-            # Apply blur to each RGB channel separately
-            hillshade_uint8 = gaussian_filter(hillshade_uint8, sigma=(gaussian_blur_sigma, gaussian_blur_sigma, 0))
+
+        if output_is_rgb:
+            hillshade_uint8 = gaussian_filter(
+                hillshade_uint8, sigma=(gaussian_blur_sigma, gaussian_blur_sigma, 0)
+            )
         else:
             hillshade_uint8 = gaussian_filter(hillshade_uint8, sigma=gaussian_blur_sigma)
 
-    # Convert to PIL Image
-    if is_rgb_water:
-        return Image.fromarray(hillshade_uint8, 'RGB')
-    else:
-        return Image.fromarray(hillshade_uint8)
+    if output_is_rgb:
+        return Image.fromarray(hillshade_uint8, "RGB")
+    return Image.fromarray(hillshade_uint8)
 
 def create_elevation_coloring(dem_data, 
                                water_mask=None,
@@ -445,10 +985,6 @@ def create_land_mask_smart_water_detection(dem_data: xarray.DataArray,
     # Water typically has elevation = 0 or very close to 0
     sea_level_mask = np.abs(elevation) < 0.5  # Within 0.5m of sea level
     land_mask = land_mask & ~sea_level_mask
-
-    # save land mask to image
-    save_to_image(land_mask, 'land_mask_debug', map_data)
-    save_to_image(sea_level_mask, 'sea_level_mask_debug', map_data)
     
     # Method 2: Remove large flat areas that are likely water bodies
     # Use simple local variation to find flat areas
@@ -485,7 +1021,8 @@ def create_printable_map(map_data: MapData,
                         shadow: bool = True,
                         input_font: str = "Bodoni 72 OS",
                         font_index: int = 0,
-                        use_title: bool = True) -> tuple[str, str]:
+                        use_title: bool = True,
+                        brightness: float = 1.0) -> tuple[str, str]:
     """
     Create printable versions (PDF and high-res image) of a hillshade map with title and drop shadow.
     
@@ -521,21 +1058,24 @@ def create_printable_map(map_data: MapData,
 
     # Calculate title space (x% of height or minimum y inch)
     title_height_px = max(int(height_px * 0.06), int(.6 * dpi))
-    title_height_px = 0.01
+    #title_height_px = 0.01
     
-    # Calculate available space for hillshade
+    # Calculate available space for hillshade. The title band lives at the top and
+    # provides the top spacing, so we only subtract a single (bottom) margin here.
+    # This lets the map use the full height below the title instead of leaving a
+    # second margin's worth of dead space.
     available_width = width_px - (2 * margin_px)
-    available_height = height_px - (2 * margin_px) - title_height_px
+    available_height = height_px - title_height_px - margin_px
     
     available_ratio = available_width / available_height
     
     if combo_ratio > available_ratio:
         # Width limited
-        combo_width = available_width
+        combo_width = int(available_width)
         combo_height = int(combo_width / combo_ratio)
     else:
         # Height limited
-        combo_height = available_height
+        combo_height = int(available_height)
         combo_width = int(combo_height * combo_ratio)
     
     # Calculate scale factor from original shadow to fitted shadow
@@ -559,7 +1099,12 @@ def create_printable_map(map_data: MapData,
         hillshade_height = combo_height
     
     hillshade_resized = map_data.hillshade.resize((hillshade_width, hillshade_height), Image.Resampling.LANCZOS)
-    
+
+    # Brighten the hillshade before compositing. Applied here (pre-alpha) so the
+    # brightness factor scales only the image, never the transparency mask.
+    if brightness != 1.0:
+        hillshade_resized = ImageEnhance.Brightness(hillshade_resized).enhance(brightness)
+
     state_mask_resized = None
     if map_data.location_mask is not None:
         # Convert numpy boolean mask to a PIL 'L' mode image for the alpha channel
@@ -573,19 +1118,37 @@ def create_printable_map(map_data: MapData,
         # Apply the mask to the alpha channel
         hillshade_resized.putalpha(state_mask_resized)
     
-    # Center the HILLSHADE in available space
+    # Horizontally center the hillshade. Vertically, anchor the map directly below
+    # the reserved title band rather than centering it on the whole page. Centering
+    # split the title/empty space evenly top and bottom, which left a large unused
+    # gap beneath the map. Any leftover vertical slack (e.g. landscape maps shorter
+    # than the available area) is centered within the region below the title.
     hillshade_x = (width_px - hillshade_width) // 2
-    hillshade_y = (height_px - hillshade_height) // 2
-    
+
     if shadow:
+        leftover_v = max(available_height - combo_height, 0)
+        shadow_y = title_height_px + leftover_v // 2
         # Shadow position is derived from hillshade position minus the offset
         shadow_x = hillshade_x - shadow_dem_offset_x
-        shadow_y = hillshade_y - shadow_dem_offset_y
-        
+        hillshade_y = shadow_y + shadow_dem_offset_y
+
         # Paste shadow first (behind hillshade)
         background.paste(shadow_img_resized, (shadow_x, shadow_y))
-    
-    
+
+        # Shadow hole-punch is low-res and can misalign vs hillshade; white-patch under
+        # hillshade with a slightly dilated mask so no dark edge bleeds through.
+        if state_mask_resized:
+            from scipy.ndimage import binary_dilation
+
+            mask_arr = np.array(state_mask_resized) > 0
+            dilated = binary_dilation(mask_arr, iterations=3)
+            dilated_mask = Image.fromarray((dilated * 255).astype(np.uint8), "L")
+            white_patch = Image.new("RGB", (hillshade_width, hillshade_height), "white")
+            background.paste(white_patch, (hillshade_x, hillshade_y), dilated_mask)
+    else:
+        leftover_v = max(available_height - hillshade_height, 0)
+        hillshade_y = title_height_px + leftover_v // 2
+
     # Paste hillshade
     if border:
         border_width = int(hillshade_width / 500)
@@ -642,12 +1205,10 @@ def create_printable_map(map_data: MapData,
         title_width = title_bbox[2] - title_bbox[0]
         title_height = title_bbox[3] - title_bbox[1]
         title_x = (width_px - title_width) // 2
-        # Center title vertically in the title space
-        # if the image was width limited, center vertically
-        if combo_width < combo_height:
-            title_y = (hillshade_y - title_height_px) // 2 + 120
-        else:
-            title_y = (combo_height - title_height) // 2 + margin_px + 120
+        # Vertically center the title within the reserved title band at the top.
+        # Subtract title_bbox[1] so the glyph's actual top (not the bbox origin) is
+        # what gets centered, keeping the text optically centered in the band.
+        title_y = (title_height_px - title_height) // 2 - title_bbox[1]
         draw.text((title_x, title_y), title, fill=(100,100,100), font=font)
     
     # Save outputs
@@ -670,6 +1231,128 @@ def create_printable_map(map_data: MapData,
     save_img.save(pdf_path, "PDF", resolution=dpi)
     
     return pdf_path, png_path, jpeg_path
+
+
+def _raster_width_height(raster) -> tuple[int, int]:
+    if isinstance(raster, Image.Image):
+        return raster.size
+    shape = np.asarray(raster).shape
+    return shape[1], shape[0]
+
+
+def _resize_raster(raster, target_width: int, target_height: int):
+    """Resize a numpy/MaskedArray/PIL raster to (width, height)."""
+    cur_w, cur_h = _raster_width_height(raster)
+    if cur_w == target_width and cur_h == target_height:
+        return raster
+
+    if isinstance(raster, Image.Image):
+        return raster.resize((target_width, target_height), Image.Resampling.LANCZOS)
+
+    from scipy.ndimage import zoom
+
+    scale_y = target_height / cur_h
+    scale_x = target_width / cur_w
+    data = np.ma.getdata(raster) if hasattr(raster, "mask") else np.asarray(raster)
+    if data.ndim == 3:
+        resized = zoom(data, (scale_y, scale_x, 1), order=1)
+    else:
+        resized = zoom(data, (scale_y, scale_x), order=1)
+
+    if hasattr(raster, "mask"):
+        mask = np.ma.getmaskarray(raster)
+        if mask.ndim == 3:
+            mask = mask[..., 0]
+        resized_mask = zoom(mask.astype(float), (scale_y, scale_x), order=0) > 0.5
+        return np.ma.array(resized, mask=resized_mask)
+    return resized
+
+
+def _sync_cached_hillshade_to_dem(hillshade, dem_data):
+    """Resize a cached hillshade when the working DEM was downsampled."""
+    dem_h, dem_w = dem_data.values.squeeze().shape
+    hs_w, hs_h = _raster_width_height(hillshade)
+    if hs_w == dem_w and hs_h == dem_h:
+        return hillshade
+    print(
+        f"Resizing cached hillshade from {hs_w}x{hs_h} to match working DEM {dem_w}x{dem_h}..."
+    )
+    return _resize_raster(hillshade, dem_w, dem_h)
+
+
+def _sync_cached_shadow_to_dem(
+    shadow_img,
+    shadow_offsets,
+    dem_data,
+    original_hillshade_size: tuple[int, int],
+):
+    """Resize cached shadow/offsets to match a downsampled working DEM.
+
+    Uses the pre-resize hillshade dimensions so shadow and hillshade stay aligned
+    (shadow canvas is hillshade + padding on each side, per shadow_offsets).
+    """
+    orig_hs_w, orig_hs_h = original_hillshade_size
+    dem_h, dem_w = dem_data.values.squeeze().shape
+    scale_x = dem_w / orig_hs_w
+    scale_y = dem_h / orig_hs_h
+    sh_w, sh_h = shadow_img.size
+    target_w = max(1, int(round(sh_w * scale_x)))
+    target_h = max(1, int(round(sh_h * scale_y)))
+    if (sh_w, sh_h) != (target_w, target_h):
+        print(f"Resizing cached shadow from {sh_w}x{sh_h} to {target_w}x{target_h}...")
+        shadow_img = shadow_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if shadow_offsets:
+        off_x, off_y = shadow_offsets
+        shadow_offsets = (int(round(off_x * scale_x)), int(round(off_y * scale_y)))
+    return shadow_img, shadow_offsets
+
+
+def _shadow_to_print_rgba(shadow: Image.Image) -> Image.Image:
+    """Convert an RGB shadow (gray on white) to RGBA with a soft alpha fade.
+
+    White/near-white pixels become transparent so the blurred tail survives
+    compositing without a hard cutoff line.
+    """
+    rgb = shadow.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    # Distance from white: 0 at white, 135 at mid-gray (120,120,120).
+    alpha = (255 - np.max(arr, axis=2)).astype(np.uint8)
+    rgba = np.dstack([arr, alpha])
+    return Image.fromarray(rgba, "RGBA")
+
+
+def _cap_print_long_edge(
+    hillshade: Image.Image,
+    shadow: Image.Image,
+    shadow_offsets: tuple[int, int] | list[int] | None,
+    max_long_edge_px: int,
+) -> tuple[Image.Image, Image.Image, tuple[int, int]]:
+    """Downscale print artifacts so the layout editor can load them in PIL."""
+    hs_w, hs_h = hillshade.size
+    sh_w, sh_h = shadow.size
+    longest = max(hs_w, hs_h, sh_w, sh_h)
+    if longest <= max_long_edge_px:
+        off = tuple(shadow_offsets) if shadow_offsets else (0, 0)
+        return hillshade, shadow, off
+
+    scale = max_long_edge_px / longest
+    new_hs = (
+        max(1, int(round(hs_w * scale))),
+        max(1, int(round(hs_h * scale))),
+    )
+    new_sh = (
+        max(1, int(round(sh_w * scale))),
+        max(1, int(round(sh_h * scale))),
+    )
+    print(
+        f"Capping print artifacts from {longest}px long edge to {max_long_edge_px}px "
+        f"({scale:.3f}x) for layout editor..."
+    )
+    hillshade = hillshade.resize(new_hs, Image.Resampling.LANCZOS)
+    shadow = shadow.resize(new_sh, Image.Resampling.LANCZOS)
+    off_x, off_y = shadow_offsets or (0, 0)
+    return hillshade, shadow, (int(round(off_x * scale)), int(round(off_y * scale)))
+
 
 def save_to_image(hillshade, filename: str, map_data: MapData = None):
     """
@@ -754,7 +1437,8 @@ def generate_map(create_debug_grid=False,
             polygon_geom=map_data.location_polygon,
             use_cache=map_data.use_cache_dem,
             vertical_exaggeration=map_data.vertical_exaggeration,
-            state_polygon=map_data.location_polygon
+            state_polygon=map_data.location_polygon,
+            resolution_m=map_data.common_config.get("dem_resolution_m"),
         )
         
         if map_data.use_cache_dem:
@@ -795,6 +1479,47 @@ def generate_map(create_debug_grid=False,
     # Reproject DEM to Web Mercator for accurate distance calculations
     map_data.dem_data = reproject_to_web_mercator(map_data.dem_data)
 
+    # Config-driven cap on the longest DEM edge (used by the Blender clay path to keep
+    # mesh sizes manageable). Runs before the masks/shadow/water so everything stays
+    # pixel-aligned with the hillshade.
+    max_dem_dim = map_data.common_config.get("max_dem_dimension")
+    if max_dem_dim is not None:
+        dem_shape = map_data.dem_data.shape
+        if len(dem_shape) == 3:
+            _, dh, dw = dem_shape
+        else:
+            dh, dw = dem_shape
+        longest = max(dh, dw)
+        if longest > max_dem_dim:
+            scale = max_dem_dim / longest
+            nh, nw = int(dh * scale), int(dw * scale)
+            map_data.dem_data = downsample_dem(map_data.dem_data, target_shape=(nh, nw))
+            print(
+                f"Early DEM downsample for max_dem_dimension={max_dem_dim}: "
+                f"({dh},{dw}) -> ({nh},{nw})"
+            )
+
+    # Cap the working DEM to a print-derived resolution ceiling so downstream steps
+    # (hillshade, masks, water) stay within memory and produce print-ready output.
+    # The longest DEM edge is capped to max_print_long_in * print_dpi (default 30in x 300dpi = 9000px).
+    # This yields roughly 30x20 @ 300 dpi ≈ 54 MP for a 2:3 aspect ratio.
+    # Configurable via common_config keys; Blender path has its own memory-based budget.
+    max_print_long_in = float(map_data.common_config.get("max_print_long_in", 30.0))
+    print_dpi = int(map_data.common_config.get("print_dpi", 300))
+    max_long_edge_px = int(max_print_long_in * print_dpi)
+    
+    dem_2d_shape = map_data.dem_data.values.squeeze().shape
+    current_long_edge = max(dem_2d_shape[0], dem_2d_shape[1])
+    current_pixels = dem_2d_shape[0] * dem_2d_shape[1]
+    
+    if current_long_edge > max_long_edge_px:
+        downsample_factor = current_long_edge / max_long_edge_px
+        print(f"Working DEM long edge is {current_long_edge}px; downsampling by {downsample_factor:.2f}x "
+              f"to stay under {max_long_edge_px}px (for {max_print_long_in}in @ {print_dpi}dpi)...")
+        map_data.dem_data = downsample_dem(map_data.dem_data, factor=downsample_factor)
+        new_shape = map_data.dem_data.values.squeeze().shape
+        print(f"Working DEM is now {new_shape[1]}x{new_shape[0]} ({new_shape[0]*new_shape[1]/1e6:.1f} MP)")
+
     # DEBUGsave dem data to image
     dem_values = map_data.dem_data.values.squeeze()
     # Normalize to 0-255
@@ -817,36 +1542,12 @@ def generate_map(create_debug_grid=False,
         # save location mask to image
         save_to_image(map_data.location_mask, 'location_mask_debug', map_data)
 
-    # --- SHADOW ---
-    if map_data.use_cache_shadow and map_data.cache_exists('shadow'):
-        print("Loading shadow from cache...")
-        map_data.shadow_img = map_data.load_from_cache('shadow')
-        # Load shadow offsets separately
-        shadow_offsets_path = map_data.get_cache_path('shadow_offsets', '.pkl')
-        if os.path.exists(shadow_offsets_path):
-            import pickle
-            with open(shadow_offsets_path, 'rb') as f:
-                map_data.shadow_offsets = pickle.load(f)
-    else:
-        print("Creating shadow...")
-        map_data.shadow_img, map_data.shadow_offsets = create_extrusion_shadow(
-            map_data.dem_data,
-            light_elevation_deg=map_data.shadow_config['light_elevation_deg'],
-            light_azimuth=map_data.shadow_config['light_azimuth'],
-            scale=map_data.shadow_config['scale'],
-            transparent_background=map_data.shadow_config['transparent_background'],
-            state_mask=map_data.location_mask
-        )
-        
-        map_data.save_to_cache('shadow', map_data.shadow_img)
-        # Save shadow offsets separately
-        shadow_offsets_path = map_data.get_cache_path('shadow_offsets', '.pkl')
-        import pickle
-        with open(shadow_offsets_path, 'wb') as f:
-            pickle.dump(map_data.shadow_offsets, f)
-
-            # save shadow to image
-    save_to_image(map_data.shadow_img, 'shadow_debug', map_data)
+    # NOTE: The drop shadow is generated *after* the hillshade (see the SHADOW
+    # block below the hillshade section). The extrusion shadow is a multi-GB
+    # raster; holding it resident while the Blender clay renderer runs as a
+    # subprocess starves Cycles of unified memory and crashes it. Deferring it
+    # keeps peak parent-process memory low during the render. Nothing between here
+    # and there consumes the shadow, so the output is unchanged.
 
     # --- WATER MASK ---
     if map_data.include_water and water_layer is not None:
@@ -879,11 +1580,35 @@ def generate_map(create_debug_grid=False,
     # --- HILLSHADE OR ELEVATION COLORING ---
     do_hillshade = map_data.common_config['do_hillshade']
     do_elevation_coloring = map_data.common_config['do_elevation_coloring']
+    cached_hillshade_orig_size = None
     
     if do_hillshade:
+        render_method = map_data.hillshade_config.get('render_method', 'og')
+
         if map_data.use_cache_hillshade and map_data.cache_exists('hillshade'):
             print("Loading hillshade from cache...")
             map_data.hillshade = map_data.load_from_cache('hillshade')
+            cached_hillshade_orig_size = _raster_width_height(map_data.hillshade)
+            map_data.hillshade = _sync_cached_hillshade_to_dem(
+                map_data.hillshade, map_data.dem_data
+            )
+        elif render_method == 'blender':
+            print("Creating hillshade (Blender clay renderer)...")
+            try:
+                map_data.hillshade = create_blender_hillshade(
+                    dem_data=map_data.dem_data,
+                    hillshade_config=map_data.hillshade_config,
+                    output_dir=map_data.output_dir,
+                )
+                print("Blender hillshade created successfully")
+            except Exception as e:
+                print(f"Blender hillshade creation failed: {e}")
+                import traceback
+                traceback.print_exc()
+                raise
+
+            if map_data.use_cache_hillshade:
+                map_data.save_to_cache('hillshade', map_data.hillshade)
         else:
             print("Creating hillshade...")
             try:
@@ -899,17 +1624,26 @@ def generate_map(create_debug_grid=False,
                 import traceback
                 traceback.print_exc()
                 raise
-            
+
             if map_data.use_cache_hillshade:
                 map_data.save_to_cache('hillshade', map_data.hillshade)
 
         save_to_image(map_data.hillshade, 'hillshade_debug', map_data)
 
+        # Brightness/contrast is applied in write_print_artifacts, on the
+        # finished map but under the route (see hillshade_adjust.py).
+
         # Add water to hillshade
         if map_data.include_water:
-            map_data.hillshade = add_water_to_hillshade(map_data.hillshade, map_data.water_mask, map_data.hillshade_config['water_color'], map_data.hillshade_config['gaussian_blur_sigma'])
+            map_data.hillshade = add_water_to_hillshade(
+                map_data.hillshade,
+                map_data.water_mask,
+                map_data.hillshade_config['water_color'],
+                map_data.hillshade_config['gaussian_blur_sigma'],
+            )
         else:
-            map_data.hillshade = Image.fromarray(map_data.hillshade)
+            if not isinstance(map_data.hillshade, Image.Image):
+                map_data.hillshade = Image.fromarray(np.asarray(map_data.hillshade))
 
         save_to_image(map_data.hillshade, 'hillshade_water_debug', map_data)
 
@@ -934,6 +1668,47 @@ def generate_map(create_debug_grid=False,
             if map_data.use_cache_elevation_coloring:
                 map_data.save_to_cache('elevation_coloring', map_data.hillshade)
 
+    # --- SHADOW ---
+    # Deferred to here (after the hillshade) so the multi-GB extrusion shadow is
+    # not resident while the Blender clay renderer runs as a subprocess. Inputs
+    # (dem_data, location_mask) are unchanged from earlier, so the result matches
+    # the previous ordering exactly.
+    if map_data.use_cache_shadow and map_data.cache_exists('shadow'):
+        print("Loading shadow from cache...")
+        map_data.shadow_img = map_data.load_from_cache('shadow')
+        # Load shadow offsets separately
+        shadow_offsets_path = map_data.get_cache_path('shadow_offsets', '.pkl')
+        if os.path.exists(shadow_offsets_path):
+            import pickle
+            with open(shadow_offsets_path, 'rb') as f:
+                map_data.shadow_offsets = pickle.load(f)
+        map_data.shadow_img, map_data.shadow_offsets = _sync_cached_shadow_to_dem(
+            map_data.shadow_img,
+            map_data.shadow_offsets,
+            map_data.dem_data,
+            cached_hillshade_orig_size or _raster_width_height(map_data.hillshade),
+        )
+    else:
+        print("Creating shadow...")
+        map_data.shadow_img, map_data.shadow_offsets = create_extrusion_shadow(
+            map_data.dem_data,
+            light_elevation_deg=map_data.shadow_config['light_elevation_deg'],
+            light_azimuth=map_data.shadow_config['light_azimuth'],
+            scale=map_data.shadow_config['scale'],
+            transparent_background=map_data.shadow_config['transparent_background'],
+            state_mask=map_data.location_mask
+        )
+        
+        map_data.save_to_cache('shadow', map_data.shadow_img)
+        # Save shadow offsets separately
+        shadow_offsets_path = map_data.get_cache_path('shadow_offsets', '.pkl')
+        import pickle
+
+        with open(shadow_offsets_path, 'wb') as f:
+            pickle.dump(map_data.shadow_offsets, f)
+
+    save_to_image(map_data.shadow_img, 'shadow_debug', map_data)
+
     # Apply transparency mask if requested
     if map_data.hillshade_config['transparent_background'] and map_data.location_mask is not None:
         # Ensure mask is the same size as the hillshade
@@ -957,6 +1732,37 @@ def generate_map(create_debug_grid=False,
         # Convert hillshade to RGBA to allow alpha compositing
         map_data.hillshade = Image.alpha_composite(map_data.hillshade.convert("RGBA"), map_data.debug_grid)
 
+    # --- ROUTE OVERLAY ---
+    # Drawn last so the polyline sits on top of the finished map. It is rendered
+    # at DEM resolution and georeferenced via the DEM transform, so it scales
+    # with the terrain when the printable map resizes the hillshade.
+    route_config = map_data.location_config.get('route_config')
+    if route_config and route_config.get('gpx_path'):
+        gpx_path = route_config['gpx_path']
+        if not os.path.isabs(gpx_path):
+            gpx_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), gpx_path)
+        if os.path.exists(gpx_path):
+            route_pts = load_gpx_track(gpx_path)
+            print(f"Drawing route ({len(route_pts)} points) from {gpx_path}...")
+            # Route goes on its own layer so tone adjustments never touch it.
+            map_data.route_overlay = draw_route_on_hillshade(
+                Image.new("RGBA", map_data.hillshade.size, (0, 0, 0, 0)),
+                route_pts,
+                map_data.dem_data,
+                color=tuple(route_config.get('color', [220, 30, 30])),
+                width=route_config.get('line_width_px'),
+                opacity=route_config.get('opacity', 255),
+                outline_color=(tuple(route_config['outline_color'])
+                               if route_config.get('outline_color') is not None
+                               else None),
+                outline_width=route_config.get('outline_width_px'),
+                mile_markers=route_config.get('mile_markers'),
+            )
+            save_to_image(Image.alpha_composite(map_data.hillshade.convert("RGBA"), map_data.route_overlay),
+                          'hillshade_route_debug', map_data)
+        else:
+            print(f"Route GPX not found, skipping route overlay: {gpx_path}")
+
     # Save basic outputs
     bbox = map_data.location_polygon.bounds
     output_base = f"{map_data.location_name}_{bbox[0]:.3f}_{bbox[1]:.3f}_{bbox[2]:.3f}_{bbox[3]:.3f}"
@@ -970,11 +1776,77 @@ def generate_map(create_debug_grid=False,
     # Save basic hillshade
     map_data.hillshade.save(map_data.hillshade_path)
     
+    # Write print-ready artifacts for the layout editor
+    write_print_artifacts(map_data)
+    
     print(f"Generated hillshade map at {map_data.hillshade_path}")
     print(f"DEM resolution: {map_data.metadata['resolution']}m")
     print(f"Image dimensions: {map_data.hillshade.size}")
     
     return map_data
+
+
+def write_print_artifacts(map_data: MapData) -> None:
+    """Write print-ready artifacts to the cache directory for the layout editor.
+    
+    Writes three files:
+      - <location>_print_hillshade.png: Final RGBA hillshade with transparency
+      - <location>_print_shadow.png: RGBA shadow image
+      - <location>_print_meta.json: Metadata (shadow_offsets, sizes, aspect ratio)
+    """
+    location = map_data.location_name
+    cache_dir = map_data.cache_dir
+
+    max_print_long_in = float(map_data.common_config.get("max_print_long_in", 30.0))
+    print_dpi = int(map_data.common_config.get("print_dpi", 300))
+    max_long_edge_px = int(max_print_long_in * print_dpi)
+
+    hillshade_rgba = map_data.hillshade.convert("RGBA")
+    shadow_rgba = _shadow_to_print_rgba(map_data.shadow_img)
+    offsets = tuple(map_data.shadow_offsets) if map_data.shadow_offsets else (0, 0)
+    hillshade_rgba, shadow_rgba, offsets = _cap_print_long_edge(
+        hillshade_rgba, shadow_rgba, offsets, max_long_edge_px
+    )
+
+    # Terrain without the route, and the route alone, so hillshade_adjust.py
+    # can re-tone the terrain and put the route back on top.
+    from hillshade_adjust import compose_print_hillshade
+    base_path = os.path.join(cache_dir, f"{location}_print_hillshade_base.png")
+    route_path = os.path.join(cache_dir, f"{location}_print_route.png")
+    hillshade_rgba.save(base_path)
+    route = getattr(map_data, "route_overlay", None)
+    if route is not None:
+        route.resize(hillshade_rgba.size, Image.Resampling.LANCZOS).save(route_path)
+    elif os.path.exists(route_path):
+        os.remove(route_path)
+    hillshade_path = compose_print_hillshade(Path(cache_dir), location)
+    print(f"Saved print hillshade: {hillshade_path}")
+
+    shadow_path = os.path.join(cache_dir, f"{location}_print_shadow.png")
+    shadow_rgba.save(shadow_path)
+    print(f"Saved print shadow: {shadow_path}")
+    
+    # Build metadata
+    hs_w, hs_h = hillshade_rgba.size
+    sh_w, sh_h = shadow_rgba.size
+    aspect_ratio = hs_w / hs_h if hs_h > 0 else 1.0
+    
+    meta = {
+        "shadow_offsets": list(offsets),
+        "hillshade_size": [hs_w, hs_h],
+        "shadow_size": [sh_w, sh_h],
+        "aspect_ratio": aspect_ratio,
+        "location_name": location,
+    }
+    # Georeference so overlays (e.g. GPX routes) can map lon/lat to hillshade pixels.
+    if map_data.dem_data is not None and map_data.dem_data.rio.crs is not None:
+        meta["dem_bounds"] = list(map_data.dem_data.rio.bounds())
+        meta["dem_crs"] = map_data.dem_data.rio.crs.to_string()
+
+    meta_path = os.path.join(cache_dir, f"{location}_print_meta.json")
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
+    print(f"Saved print metadata: {meta_path}")
 
 def get_state_bbox_and_mask(state_name, land_only=True, location_name="unnamed", base_dir: Optional[str] = None):
     """
@@ -1077,65 +1949,81 @@ def downsample_dem(
 
     return dem_downsampled
 
-if __name__ == "__main__":
-    # Example usage for a state
-    title = ""
-    sun_azimuth = 300
-    sun_altitude = 65
-    land_only = True  # Set to False to include state marine/Great Lakes territory
-    #location_name = state_name.lower()
-
-    # provide state, county, or coordinates
+def main() -> int:
+    """CLI entry point for map generation.
+    
+    Usage:
+        python maps_main.py <Location>
+        python maps_main.py Utah --base-dir /Volumes/sandisk1
+        python maps_main.py "St. George Marathon" --debug-grid
+    
+    Generates hillshade/Blender maps and writes print-ready artifacts to the
+    cache directory for use by maps_print_layout.py.
     """
-    Class will init the bounding box, location name, etc
-    Call each function and save the output to the class
-    Save hillshade, dem, etc
-    """
-    from map_data import MapData
+    import argparse
+    
+    parser = argparse.ArgumentParser(
+        description="Generate hillshade maps and print-ready artifacts.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+    python maps_main.py Utah
+    python maps_main.py "St. George Marathon" --base-dir /Volumes/sandisk1
+    python maps_main.py Michigan --debug-grid
 
-    base_dir = "/Volumes/sandisk1"
-    location = "Oregon"
-    map_data = MapData(location_name=location, base_dir=base_dir)
-
-
-    font_list = [
-        ("Bodoni 72 OS.ttc", 0),
-        ("Bodoni 72 Smallcaps Book.ttf", 0),
-        ("Hoefler Text.ttc", 0),
-        ("Avenir Next.ttc", 10),  # Ultra Light
-        ("Avenir Next.ttc", 7),   # Bold Italic
-    ]
-    font_index = 4  # Ultra Light
-    font_file, font_idx = font_list[font_index]
+The generated artifacts are saved to <base_dir>/data_cache/<location>/:
+    <location>_print_hillshade.png  - Final RGBA hillshade
+    <location>_print_shadow.png     - RGBA shadow image
+    <location>_print_meta.json      - Metadata for the layout editor
+        """
+    )
+    parser.add_argument(
+        "location",
+        help="Location name matching a key in location_configs.json (e.g. 'Utah', 'Michigan', 'St. George Marathon')"
+    )
+    parser.add_argument(
+        "--base-dir",
+        default="/Volumes/sandisk1",
+        help="Base directory for cache and output (default: /Volumes/sandisk1)"
+    )
+    parser.add_argument(
+        "--debug-grid",
+        action="store_true",
+        help="Overlay a numbered grid of DEM tiles for debugging"
+    )
+    parser.add_argument(
+        "--no-adjust",
+        action="store_true",
+        help="Skip the brightness/contrast window at the end (saved settings still apply)"
+    )
+    args = parser.parse_args()
+    
+    print(f"Generating map for: {args.location}")
+    print(f"Base directory: {args.base_dir}")
+    
+    map_data = MapData(location_name=args.location, base_dir=args.base_dir)
     
     map_data = generate_map(
-        create_debug_grid=False,
+        create_debug_grid=args.debug_grid,
         map_data=map_data
     )
+    
+    print("\n" + "=" * 60)
+    print("Map generation complete!")
+    print(f"Print artifacts written to: {map_data.cache_dir}")
+    print("  - {}_print_hillshade.png".format(args.location))
+    print("  - {}_print_shadow.png".format(args.location))
+    print("  - {}_print_meta.json".format(args.location))
+    print("\nNext step: run maps_print_layout.py to create print layouts")
+    print("=" * 60)
+
+    if not args.no_adjust:
+        from hillshade_adjust import run_editor
+        run_editor(args.location, Path(map_data.cache_dir))
+    
+    return 0
 
 
-    output_dir = os.path.join(base_dir, "output")
-    os.makedirs(output_dir, exist_ok=True)
-    printable_base = os.path.join(output_dir, f"{title}_print")
-    pdf_path, png_path, jpeg_path = create_printable_map(
-        map_data=map_data,
-        title=title,
-        output_prefix=printable_base,
-        width_inches=25.0,
-        height_inches=20.0,
-        margin_inches=0.5,
-        dpi=500, # 2400
-        border=False,
-        shadow=True,
-        input_font=font_file,
-        font_index=font_idx
-    )
-
-    # Michigan : 3:4 -> 24x32
-    # Utah: 2:3 -> 20x30
-    # Oregon: 5:4 or 4:3
-    # Minnesota: 3:4 -> 24x32
-    print(f"Generated printable map versions:")
-    print(f"PDF: {pdf_path}")
-    print(f"High-res image: {png_path}")
-    print(f"High-res image: {jpeg_path}")
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
+# Builds the rvt_env conda environment used by maps_main.py and related scripts.
+#
+# WARNING: this DELETES and recreates rvt_env from scratch. Do not `source` it
+# just to activate the env; use `conda activate rvt_env` for that.
+# Run it as `bash setup_env.sh`; it asks before deleting (pass --yes to skip).
 set -euo pipefail
 
 ENV_NAME="rvt_env"
 PYTHON_VERSION="3.11"
 
+if [[ "${1:-}" != "--yes" ]]; then
+  read -r -p "This deletes and rebuilds the '${ENV_NAME}' conda env. Continue? [y/N] " reply
+  [[ "${reply}" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
+fi
+
 conda env remove -n "${ENV_NAME}" -y || true
 conda create -n "${ENV_NAME}" "python=${PYTHON_VERSION}" -c conda-forge --strict-channel-priority -y
-conda activate "${ENV_NAME}"
 
-conda install -y -c conda-forge \
+# Install by env name instead of `conda activate`, which fails in non-interactive shells.
+conda install -y -n "${ENV_NAME}" -c conda-forge --strict-channel-priority \
   gdal \
   rasterio \
   xdem \
@@ -18,11 +28,20 @@ conda install -y -c conda-forge \
   pyproj \
   numpy \
   scipy \
-  pillow
+  pillow \
+  richdem
 
-python -m pip install --upgrade pip setuptools wheel
-pip install \
+PY="$(conda run -n "${ENV_NAME}" which python)"
+"${PY}" -m pip install --upgrade pip setuptools wheel
+"${PY}" -m pip install \
   rvt-py \
   py3dep \
   pynhd \
-  pygeohydro
+  pygeohydro \
+  pyvista \
+  opencv-python \
+  laspy \
+  scikit-image \
+  mitsuba
+
+"${PY}" -c "import xdem, rasterio, rvt, pyvista, cv2, laspy, skimage, richdem; print('${ENV_NAME} ready')"

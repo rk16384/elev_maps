@@ -20,13 +20,15 @@ import requests
 import rioxarray
 import xarray
 from rasterio.errors import RasterioIOError
+from rasterio.enums import Resampling
 from rasterio.merge import merge as rio_merge
 from shapely.geometry import box, shape
 
 from utils import bbox_to_land_area, land_area_to_resolution
 
 
-def fetch_dem_from_3dep(bbox: tuple, resolution: int, timeout: int = 120, max_retries: int = 3):
+def fetch_dem_from_3dep(bbox: tuple, resolution: int, timeout: int = 120, max_retries: int = 3,
+                        size: tuple | None = None):
     """
     Fetch DEM data from USGS 3DEP service with retry logic.
     
@@ -35,6 +37,8 @@ def fetch_dem_from_3dep(bbox: tuple, resolution: int, timeout: int = 120, max_re
         resolution: Resolution in meters
         timeout: Request timeout in seconds (default 120s for larger requests)
         max_retries: Maximum number of retry attempts for timeout/network errors
+        size: Optional explicit (width, height) in pixels. When given, it is used
+              as-is so callers can request an exact, grid-aligned pixel layout.
         
     Returns:
         xarray.DataArray of DEM data
@@ -46,8 +50,11 @@ def fetch_dem_from_3dep(bbox: tuple, resolution: int, timeout: int = 120, max_re
     
     # Calculate image size from resolution
     deg_to_m = 111320  # Approximation for degrees to meters at mid-latitudes
-    width = int((bbox[2] - bbox[0]) * deg_to_m / resolution)
-    height = int((bbox[3] - bbox[1]) * deg_to_m / resolution)
+    if size is not None:
+        width, height = int(size[0]), int(size[1])
+    else:
+        width = int((bbox[2] - bbox[0]) * deg_to_m / resolution)
+        height = int((bbox[3] - bbox[1]) * deg_to_m / resolution)
     
     # Limit to ~16 million pixels to avoid server errors
     ignore_server_errors = True
@@ -279,17 +286,103 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
     retryable_status_codes = {429, 500, 502, 503, 504}
     non_retryable_status_codes = {400, 401, 403, 404, 422}
     deg_to_m = 111320  # Approximate conversion at mid-latitudes
-    
-    def _get_tile_cache_path(tile_bounds, resolution):
-        """Generate cache path for a tile."""
-        bbox_str = f"{tile_bounds[0]:.6f}_{tile_bounds[1]:.6f}_{tile_bounds[2]:.6f}_{tile_bounds[3]:.6f}"
-        return cache_dir / f"tile_{bbox_str}_{resolution}m.tif"
 
-    def _estimate_pixel_count(tile_bounds, resolution):
-        """Estimate request pixel count for a tile at a given resolution."""
-        width = max(1, int((tile_bounds[2] - tile_bounds[0]) * deg_to_m / resolution))
-        height = max(1, int((tile_bounds[3] - tile_bounds[1]) * deg_to_m / resolution))
+    # ------------------------------------------------------------------
+    # Global pixel grid shared by every tile.
+    #
+    # Tiles are described by integer (col0, row0, col1, row1) indices in
+    # "base pixels" (1 base px = 1 m worth of degrees, square in degrees,
+    # anchored at the bbox's NW corner). Every resolution r uses the grid
+    # x0 + k*r*base_px, so all tiles at all resolutions land on the same
+    # lattice and merge without resampling or sub-pixel shifts. Without
+    # this, each request got its own truncated pixel size/origin and
+    # stitching produced visible seams (a "checkerboard" in hillshade).
+    # ------------------------------------------------------------------
+    base_px = 1.0 / deg_to_m
+    grid_x0, grid_y0 = minx, maxy
+    total_cols = int(np.ceil((maxx - minx) / base_px))
+    total_rows = int(np.ceil((maxy - miny) / base_px))
+    tile_pad_px = 8  # padding (in output pixels) to avoid server edge artifacts
+    grid_tag = "g2"  # bump to invalidate cached tiles from older layouts
+
+    def _idx_to_bounds(c0, r0, c1, r1):
+        """Grid indices -> (west, south, east, north) degrees."""
+        return (grid_x0 + c0 * base_px, grid_y0 - r1 * base_px,
+                grid_x0 + c1 * base_px, grid_y0 - r0 * base_px)
+
+    def _snap_to_res(idx, resolution):
+        """Snap tile indices outward to the grid of a given resolution."""
+        c0, r0, c1, r1 = idx
+        r = int(resolution)
+        return ((c0 // r) * r, (r0 // r) * r, -(-c1 // r) * r, -(-r1 // r) * r)
+
+    def _get_tile_cache_path(idx, resolution):
+        """Generate cache path for a tile."""
+        c0, r0, c1, r1 = idx
+        return cache_dir / (
+            f"tile_{grid_tag}_{grid_x0:.6f}_{grid_y0:.6f}_{c0}_{r0}_{c1}_{r1}_{resolution}m.tif"
+        )
+
+    def _estimate_pixel_count(idx, resolution):
+        """Request pixel count (including padding) for a tile at a given resolution."""
+        c0, r0, c1, r1 = _snap_to_res(idx, resolution)
+        r = int(resolution)
+        width = (c1 - c0) // r + 2 * tile_pad_px
+        height = (r1 - r0) // r + 2 * tile_pad_px
         return width, height, width * height
+
+    def _fetch_aligned_tile(idx, resolution):
+        """
+        Fetch a tile exactly on the global grid at the given resolution.
+
+        Requests the tile padded by tile_pad_px on each side, verifies the
+        returned georeferencing matches the expected grid (resampling onto it
+        if the server deviated), then crops the padding off.
+        """
+        from affine import Affine
+
+        r = int(resolution)
+        c0, r0, c1, r1 = _snap_to_res(idx, r)
+        pad = tile_pad_px * r
+        pc0, pr0, pc1, pr1 = c0 - pad, r0 - pad, c1 + pad, r1 + pad
+        req_bounds = _idx_to_bounds(pc0, pr0, pc1, pr1)
+        width, height = (pc1 - pc0) // r, (pr1 - pr0) // r
+        px = r * base_px
+
+        dem = fetch_dem_from_3dep(req_bounds, r, max_retries=1, size=(width, height))
+
+        expected = Affine(px, 0.0, req_bounds[0], 0.0, -px, req_bounds[3])
+        got = dem.rio.transform()
+        aligned = (
+            dem.shape == (height, width)
+            and abs(got.a - px) < 1e-6 * px
+            and abs(got.e + px) < 1e-6 * px
+            and abs(got.c - expected.c) < 0.01 * px
+            and abs(got.f - expected.f) < 0.01 * px
+        )
+        if not aligned:
+            print(
+                f"    Warning: server grid deviated (shape {dem.shape} vs {(height, width)}, "
+                f"px {got.a:.4e} vs {px:.4e}); resampling onto global grid."
+            )
+            nodata_val = dem.rio.nodata if dem.rio.nodata is not None else -9999
+            dem = dem.rio.write_nodata(nodata_val).rio.reproject(
+                dem.rio.crs, shape=(height, width), transform=expected,
+                resampling=Resampling.bilinear, nodata=nodata_val,
+            )
+        else:
+            # Snap to the exact expected transform (removes float round-off)
+            dem = dem.rio.write_transform(expected)
+
+        dem = dem.isel(y=slice(tile_pad_px, height - tile_pad_px),
+                       x=slice(tile_pad_px, width - tile_pad_px))
+        inner = Affine(px, 0.0, grid_x0 + c0 * base_px, 0.0, -px, grid_y0 - r0 * base_px)
+        ny, nx = dem.shape
+        dem = dem.assign_coords(
+            x=inner.c + (np.arange(nx) + 0.5) * px,
+            y=inner.f - (np.arange(ny) + 0.5) * px,
+        ).rio.write_transform(inner)
+        return dem
 
     def _is_decode_error(exc):
         """Detect raster decode/open errors for in-memory TIFF responses."""
@@ -320,13 +413,13 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
 
         return "non_retryable", status_code
     
-    def _process_tile(tile_geom, tile_id, depth=0):
+    def _process_tile(idx, tile_id, depth=0):
         """
-        Recursively process a tile, subdividing if necessary.
+        Recursively process a tile (grid indices), subdividing if necessary.
         
         Returns list of successfully fetched DEM DataArrays.
         """
-        tile_bounds = tile_geom.bounds
+        tile_bounds = _idx_to_bounds(*idx)
         tile_width = tile_bounds[2] - tile_bounds[0]
         tile_height = tile_bounds[3] - tile_bounds[1]
         is_min_size = tile_width < min_tile_size or tile_height < min_tile_size
@@ -336,7 +429,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
         
         for resolution in resolutions:
             # Check cache first
-            cache_path = _get_tile_cache_path(tile_bounds, resolution)
+            cache_path = _get_tile_cache_path(idx, resolution)
             if use_cache and cache_path.exists():
                 print(f"{indent}  Loading cached tile at {resolution}m...")
                 with rioxarray.open_rasterio(cache_path) as rds:
@@ -344,14 +437,14 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
                 print(f"{indent}  Loaded from cache: {dem_data.shape}")
                 return [dem_data]
 
-            req_width, req_height, pixel_count = _estimate_pixel_count(tile_bounds, resolution)
+            req_width, req_height, pixel_count = _estimate_pixel_count(idx, resolution)
             if pixel_count > max_tile_pixels:
                 if not is_min_size:
                     print(
                         f"{indent}  {resolution}m request too large "
                         f"({req_width}x{req_height}={pixel_count:,} px), subdividing before request..."
                     )
-                    return _subdivide_tile(tile_geom, tile_id, depth)
+                    return _subdivide_tile(idx, tile_id, depth)
                 print(
                     f"{indent}  {resolution}m request too large "
                     f"({req_width}x{req_height}={pixel_count:,} px) at minimum tile size, trying next resolution."
@@ -362,7 +455,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
 
             for attempt in range(1, max_fetch_retries + 1):
                 try:
-                    dem_data = fetch_dem_from_3dep(tile_bounds, resolution, max_retries=1)
+                    dem_data = _fetch_aligned_tile(idx, resolution)
 
                     # Validate the data
                     data_values = dem_data.values
@@ -393,7 +486,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
                     if isinstance(e, ValueError) and "valid data" in err_msg:
                         if not is_min_size:
                             print(f"{indent}  {err_msg}, subdividing...")
-                            return _subdivide_tile(tile_geom, tile_id, depth)
+                            return _subdivide_tile(idx, tile_id, depth)
                         print(f"{indent}  {err_msg} at minimum tile size, trying next resolution.")
                         break
 
@@ -421,7 +514,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
                                 f"{indent}  Failed at {resolution}m after {max_fetch_retries} attempts "
                                 f"(error: {err_label}), subdividing..."
                             )
-                            return _subdivide_tile(tile_geom, tile_id, depth)
+                            return _subdivide_tile(idx, tile_id, depth)
                         print(
                             f"{indent}  Failed at {resolution}m after {max_fetch_retries} attempts "
                             f"(error: {err_label}) at minimum tile size, trying next resolution."
@@ -438,22 +531,30 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
             print(f"{indent}  Tile at minimum size, skipping.")
         else:
             print(f"{indent}  All resolutions failed, subdividing as last resort...")
-            return _subdivide_tile(tile_geom, tile_id, depth)
+            return _subdivide_tile(idx, tile_id, depth)
         
         return []
     
-    def _subdivide_tile(tile_geom, tile_id, depth):
-        """Subdivide a tile into 4 quadrants and process each."""
-        t_minx, t_miny, t_maxx, t_maxy = tile_geom.bounds
-        midx = (t_minx + t_maxx) / 2
-        midy = (t_miny + t_maxy) / 2
+    # Split points are multiples of this so children stay aligned to every
+    # resolution's grid (lcm of the integer resolutions).
+    split_align = int(np.lcm.reduce([int(r) for r in resolutions]))
+
+    def _split(a, b):
+        mid = (a + b) // 2
+        snapped = int(round(mid / split_align)) * split_align
+        return snapped if a < snapped < b else mid
+
+    def _subdivide_tile(idx, tile_id, depth):
+        """Subdivide a tile into 4 grid-aligned quadrants and process each."""
+        c0, r0, c1, r1 = idx
+        mc, mr = _split(c0, c1), _split(r0, r1)
         
         child_dems = []
-        # NW, NE, SW, SE quadrants
-        child_dems.extend(_process_tile(box(t_minx, midy, midx, t_maxy), f"{tile_id}.1", depth + 1))
-        child_dems.extend(_process_tile(box(midx, midy, t_maxx, t_maxy), f"{tile_id}.2", depth + 1))
-        child_dems.extend(_process_tile(box(t_minx, t_miny, midx, midy), f"{tile_id}.3", depth + 1))
-        child_dems.extend(_process_tile(box(midx, t_miny, t_maxx, midy), f"{tile_id}.4", depth + 1))
+        # NW, NE, SW, SE quadrants (rows increase southward)
+        child_dems.extend(_process_tile((c0, r0, mc, mr), f"{tile_id}.1", depth + 1))
+        child_dems.extend(_process_tile((mc, r0, c1, mr), f"{tile_id}.2", depth + 1))
+        child_dems.extend(_process_tile((c0, mr, mc, r1), f"{tile_id}.3", depth + 1))
+        child_dems.extend(_process_tile((mc, mr, c1, r1), f"{tile_id}.4", depth + 1))
         return child_dems
     
     # Start processing from the whole area
@@ -461,8 +562,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
     print("Starting mosaic extraction...")
     print("-" * 40)
     
-    initial_tile = box(minx, miny, maxx, maxy)
-    processed_tiles = _process_tile(initial_tile, "1", depth=0)
+    processed_tiles = _process_tile((0, 0, total_cols, total_rows), "1", depth=0)
     
     if not processed_tiles:
         print("\nFailed to fetch any DEM tiles.")
@@ -509,34 +609,46 @@ def _merge_tiles(tiles: list):
     """
     Merge multiple DEM tiles into a single DataArray.
     
-    Handles tiles of different resolutions by resampling to the highest.
+    Tiles are expected to lie on a shared pixel grid (see extract_dem_mosaic),
+    so same-resolution tiles are placed exactly with no resampling. Coarser
+    fallback tiles are bilinearly upsampled onto the finest grid; finer tiles
+    take priority where they overlap.
     """
     if len(tiles) == 1:
         return tiles[0]
     
-    # Check if we have multiple resolutions
-    resolutions = {abs(dem.rio.resolution()[0]) for dem in tiles}
-    if len(resolutions) > 1:
-        target_res = min(resolutions)
-        print(f"  Multiple resolutions found, resampling to highest ({target_res:.8f}°)")
+    # Finest tiles first so method='first' prefers high-resolution data
+    tiles = sorted(tiles, key=lambda dem: abs(dem.rio.resolution()[0]))
+    
+    # Check if we have multiple resolutions (compare with tolerance)
+    res_values = [abs(dem.rio.resolution()[0]) for dem in tiles]
+    finest = res_values[0]
+    if any(abs(r - finest) > 1e-6 * finest for r in res_values):
+        target_res = finest
+        print(f"  Multiple resolutions found, upsampling coarse tiles to finest ({target_res:.8e}°)")
     else:
         target_res = None
+    
+    nodata_val = tiles[0].rio.nodata if tiles[0].rio.nodata is not None else -9999
     
     # Use temporary files for rasterio merge
     temp_files = []
     try:
         for i, dem in enumerate(tiles):
             with tempfile.NamedTemporaryFile(suffix='.tif', delete=False) as temp_f:
-                dem.rio.to_raster(temp_f.name)
+                dem.rio.write_nodata(nodata_val).rio.to_raster(temp_f.name)
                 temp_files.append(temp_f.name)
         
         # Open and merge
         srcs = [rasterio.open(f) for f in temp_files]
         try:
             if target_res:
-                mosaic_arr, out_trans = rio_merge(srcs, method='first', res=target_res)
+                mosaic_arr, out_trans = rio_merge(
+                    srcs, method='first', res=target_res, nodata=nodata_val,
+                    resampling=Resampling.bilinear,
+                )
             else:
-                mosaic_arr, out_trans = rio_merge(srcs, method='first')
+                mosaic_arr, out_trans = rio_merge(srcs, method='first', nodata=nodata_val)
         finally:
             for src in srcs:
                 src.close()
@@ -547,11 +659,11 @@ def _merge_tiles(tiles: list):
             mosaic_arr[0],
             dims=("y", "x"),
             coords={
-                "y": (("y",), out_trans.f + np.arange(mosaic_arr.shape[1]) * out_trans.e),
-                "x": (("x",), out_trans.c + np.arange(mosaic_arr.shape[2]) * out_trans.a),
+                "y": (("y",), out_trans.f + (np.arange(mosaic_arr.shape[1]) + 0.5) * out_trans.e),
+                "x": (("x",), out_trans.c + (np.arange(mosaic_arr.shape[2]) + 0.5) * out_trans.a),
             },
             attrs=first_tile.attrs
-        ).rio.write_crs(first_tile.rio.crs).rio.write_transform(out_trans)
+        ).rio.write_crs(first_tile.rio.crs).rio.write_transform(out_trans).rio.write_nodata(nodata_val)
         
         return merged_da
         

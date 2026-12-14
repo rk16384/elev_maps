@@ -5,9 +5,14 @@ Run after the interactive mesh viewer. Loads a mesh_render_*.png (mostly white
 with grayscale object), adds an adjustable light-gray drop shadow, and lets the
 user save the composite at full resolution.
 
+The interactive editor uses a downscaled preview (~800 px) for speed. Shadow offset
+and blur are stored as fractions of image size so they scale with render resolution.
+Press 's' to composite and save at the source mesh render size.
+
 Usage:
     python drop_shadow_editor.py <name>
     python drop_shadow_editor.py <name> --auto-accept
+    python drop_shadow_editor.py <name> --gpx   # gpx_mesh_render_* -> gpx_shadow_*
 
     Where <name> is a folder within /Volumes/sandisk1/data_cache/mountain_mesh_data/ (e.g., mt-baker).
     The script will find and use the most recent mesh_render_*.png in that folder.
@@ -29,19 +34,43 @@ from PIL import Image, ImageFilter
 OBJECT_LUMINANCE_THRESHOLD = 255
 # Light gray for shadow (RGB)
 SHADOW_COLOR = (200, 200, 200)
+# Legacy default render size used to derive normalized defaults and migrate old JSON.
+LEGACY_REF_WIDTH = 8192
+LEGACY_REF_HEIGHT = 6135
+
 DEFAULT_SHADOW_SETTINGS = {
-    "offset_x": 175,
-    "offset_y": 221,
-    "blur_radius": 50,
-    "shadow_gray": 159,
+    "offset_x_pct": 175 / LEGACY_REF_WIDTH,
+    "offset_y_pct": 311 / LEGACY_REF_HEIGHT,
+    "blur_pct": 52.59938837920489 / min(LEGACY_REF_WIDTH, LEGACY_REF_HEIGHT),
+    "shadow_gray": 172,
 }
 BASE_DIR = Path("/Volumes/sandisk1/data_cache/mountain_mesh_data")
+# Interactive preview cap; full-resolution composite runs only on save.
+PREVIEW_MAX = 800
 
 
-def load_image(path: Path) -> Image.Image:
-    """Load image as RGB."""
+def allow_large_images() -> None:
+    """Trust local mesh renders — disable Pillow's decompression bomb guard."""
+    Image.MAX_IMAGE_PIXELS = None
+
+
+def load_image(path: Path, *, max_dimension: int | None = None) -> Image.Image:
+    """Load image as RGB. Optionally downscale so longest side <= max_dimension."""
+    allow_large_images()
     img = Image.open(path).convert("RGB")
+    if max_dimension is not None and max_dimension > 0:
+        w, h = img.size
+        scale = min(max_dimension / max(w, h), 1.0)
+        if scale < 1.0:
+            img = img.resize(
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
     return img
+
+
+def preview_scale(full_w: int, full_h: int, preview_max: int = PREVIEW_MAX) -> float:
+    return min(preview_max / max(full_w, full_h), 1.0)
 
 
 def build_object_mask(img: Image.Image) -> Image.Image:
@@ -145,6 +174,18 @@ def offset_mask(mask: Image.Image, dx: int, dy: int) -> Image.Image:
     return out
 
 
+def shadow_padding(offset_x: int, offset_y: int, blur_radius: float) -> tuple[int, int]:
+    """Per-axis padding (px) needed so the offset, blurred shadow never clips.
+
+    Room is reserved for the mask shift plus enough clear margin that PIL's
+    GaussianBlur kernel is not truncated at the canvas edge (~8 radii).
+    """
+    blur_pad = int(max(0.0, float(blur_radius)) * 8.0) + 32
+    pad_x = abs(int(offset_x)) + blur_pad
+    pad_y = abs(int(offset_y)) + blur_pad
+    return pad_x, pad_y
+
+
 def build_shadow_layer(
     original: Image.Image,
     mask: Image.Image,
@@ -152,17 +193,30 @@ def build_shadow_layer(
     offset_y: int,
     blur_radius: float,
     shadow_gray: int = 200,
-) -> Image.Image:
-    """Build shadow layer: white bg with gray blurred shadow."""
+) -> tuple[Image.Image, tuple[int, int]]:
+    """Build shadow layer: white bg with gray blurred shadow.
+
+    The layer is rendered on a canvas padded by :func:`shadow_padding` so the
+    offset + blurred shadow fades to white before the edge instead of being
+    clipped. Returns ``(shadow_layer, (pad_x, pad_y))`` where ``(pad_x, pad_y)``
+    is the inset at which the original object should be pasted.
+    """
     w, h = original.size
-    shifted = offset_mask(mask, offset_x, offset_y)
+    pad_x, pad_y = shadow_padding(offset_x, offset_y, blur_radius)
+    cw, ch = w + 2 * pad_x, h + 2 * pad_y
+
+    # Place the object mask on the padded canvas, then apply the user offset.
+    padded_mask = Image.new("L", (cw, ch), 0)
+    padded_mask.paste(mask, (pad_x, pad_y))
+    shifted = offset_mask(padded_mask, offset_x, offset_y)
     if blur_radius > 0.5:
         shifted = shifted.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-    shadow_layer = Image.new("RGB", (w, h), (255, 255, 255))
+
+    shadow_layer = Image.new("RGB", (cw, ch), (255, 255, 255))
     shadow_color = (shadow_gray, shadow_gray, shadow_gray)
-    gray_img = Image.new("RGB", (w, h), shadow_color)
+    gray_img = Image.new("RGB", (cw, ch), shadow_color)
     shadow_layer.paste(gray_img, (0, 0), mask=shifted)
-    return shadow_layer
+    return shadow_layer, (pad_x, pad_y)
 
 
 def composite_with_shadow(
@@ -175,11 +229,11 @@ def composite_with_shadow(
     """Full pipeline: object mask for shadow, image mask for compositing."""
     shadow_mask = build_object_mask(original)
     image_mask = build_image_mask(original)
-    shadow_layer = build_shadow_layer(
+    shadow_layer, (pad_x, pad_y) = build_shadow_layer(
         original, shadow_mask, offset_x, offset_y, blur_radius, shadow_gray
     )
     result = shadow_layer.copy()
-    result.paste(original, (0, 0), mask=image_mask)
+    result.paste(original, (pad_x, pad_y), mask=image_mask)
     return result
 
 
@@ -197,34 +251,77 @@ def load_mesh_settings(settings_path: Path) -> dict:
     return {}
 
 
-def parse_shadow_settings(mesh_settings: dict) -> dict:
-    """Return validated shadow settings from mesh settings with defaults."""
+def normalize_shadow_settings(raw: dict | None) -> dict:
+    """Return shadow settings as fractions of image width/height (resolution-independent)."""
     settings = DEFAULT_SHADOW_SETTINGS.copy()
-    raw = mesh_settings.get("shadow_settings")
     if not isinstance(raw, dict):
         return settings
 
-    if isinstance(raw.get("offset_x"), (int, float)):
-        settings["offset_x"] = int(raw["offset_x"])
-    if isinstance(raw.get("offset_y"), (int, float)):
-        settings["offset_y"] = int(raw["offset_y"])
-    if isinstance(raw.get("blur_radius"), (int, float)):
-        settings["blur_radius"] = float(raw["blur_radius"])
+    if isinstance(raw.get("offset_x_pct"), (int, float)):
+        settings["offset_x_pct"] = float(raw["offset_x_pct"])
+    if isinstance(raw.get("offset_y_pct"), (int, float)):
+        settings["offset_y_pct"] = float(raw["offset_y_pct"])
+    if isinstance(raw.get("blur_pct"), (int, float)):
+        settings["blur_pct"] = float(raw["blur_pct"])
+
+    # Migrate legacy absolute-pixel settings using stored or default reference size.
+    ref_w = int(raw.get("reference_width", LEGACY_REF_WIDTH))
+    ref_h = int(raw.get("reference_height", LEGACY_REF_HEIGHT))
+    ref_min = max(1, min(ref_w, ref_h))
+    if "offset_x_pct" not in raw and isinstance(raw.get("offset_x"), (int, float)):
+        settings["offset_x_pct"] = float(raw["offset_x"]) / ref_w
+    if "offset_y_pct" not in raw and isinstance(raw.get("offset_y"), (int, float)):
+        settings["offset_y_pct"] = float(raw["offset_y"]) / ref_h
+    if "blur_pct" not in raw and isinstance(raw.get("blur_radius"), (int, float)):
+        settings["blur_pct"] = float(raw["blur_radius"]) / ref_min
+
     if isinstance(raw.get("shadow_gray"), (int, float)):
         settings["shadow_gray"] = int(raw["shadow_gray"])
-
     settings["shadow_gray"] = max(0, min(255, settings["shadow_gray"]))
     return settings
 
 
-def save_shadow_settings(settings_path: Path, state: dict) -> None:
-    """Persist shadow settings into mesh_settings.json without losing other keys."""
+def shadow_settings_to_pixels(
+    settings: dict,
+    image_width: int,
+    image_height: int,
+) -> dict:
+    """Convert normalized shadow settings to pixel values for a given image size."""
+    width = max(1, int(image_width))
+    height = max(1, int(image_height))
+    min_side = min(width, height)
+    return {
+        "offset_x": int(round(float(settings["offset_x_pct"]) * width)),
+        "offset_y": int(round(float(settings["offset_y_pct"]) * height)),
+        "blur_radius": float(settings["blur_pct"]) * min_side,
+        "shadow_gray": int(settings["shadow_gray"]),
+    }
+
+
+def parse_shadow_settings(mesh_settings: dict, image_width: int, image_height: int) -> dict:
+    """Return shadow settings in pixels for the given image dimensions."""
+    normalized = normalize_shadow_settings(mesh_settings.get("shadow_settings"))
+    pixels = shadow_settings_to_pixels(normalized, image_width, image_height)
+    pixels.update(normalized)
+    return pixels
+
+
+def save_shadow_settings(
+    settings_path: Path,
+    state: dict,
+    *,
+    image_width: int,
+    image_height: int,
+) -> None:
+    """Persist resolution-independent shadow settings into mesh_settings.json."""
     mesh_settings = load_mesh_settings(settings_path)
     mesh_settings["shadow_settings"] = {
-        "offset_x": int(state["offset_x"]),
-        "offset_y": int(state["offset_y"]),
-        "blur_radius": float(state["blur_radius"]),
+        "offset_x_pct": float(state["offset_x_pct"]),
+        "offset_y_pct": float(state["offset_y_pct"]),
+        "blur_pct": float(state["blur_pct"]),
         "shadow_gray": int(state["shadow_gray"]),
+        "reference_width": int(image_width),
+        "reference_height": int(image_height),
     }
     with open(settings_path, "w") as handle:
         json.dump(mesh_settings, handle, indent=2)
@@ -235,60 +332,80 @@ def run_editor(image_path: Path, settings_path: Path) -> None:
     import tkinter as tk
     from tkinter import ttk
 
-    original = load_image(image_path)
-    w, h = original.size
-    shadow_mask = build_object_mask(original)
-    image_mask = build_image_mask(original)
+    allow_large_images()
+    with Image.open(image_path) as probe:
+        full_w, full_h = probe.size
 
-    # Preview max size
-    PREVIEW_MAX = 800
-    scale = min(PREVIEW_MAX / w, PREVIEW_MAX / h, 1.0)
-    preview_size = (int(w * scale), int(h * scale))
-    ARROW_STEP = 3
-    SLIDER_OFFSET_RANGE = 500
-    shadow_settings = parse_shadow_settings(load_mesh_settings(settings_path))
+    # Lightweight preview assets — full-res composite only on save.
+    scale = preview_scale(full_w, full_h)
+    preview_img = load_image(image_path, max_dimension=PREVIEW_MAX)
+    shadow_mask = build_object_mask(preview_img)
+    image_mask = build_image_mask(preview_img)
+
+    # Slider ranges scale with image size so shadow tuning stays proportional.
+    offset_range_x = max(50, int(round(0.061 * full_w)))
+    offset_range_y = max(50, int(round(0.082 * full_h)))
+    blur_max = max(10.0, min(full_w, full_h) * 0.0165)
+    arrow_step_x = max(1, int(round(0.00037 * full_w)))
+    arrow_step_y = max(1, int(round(0.00049 * full_h)))
+
+    mesh_settings = load_mesh_settings(settings_path)
+    norm = normalize_shadow_settings(mesh_settings.get("shadow_settings"))
 
     state = {
-        "offset_x": max(-SLIDER_OFFSET_RANGE, min(SLIDER_OFFSET_RANGE, int(shadow_settings["offset_x"]))),
-        "offset_y": max(-SLIDER_OFFSET_RANGE, min(SLIDER_OFFSET_RANGE, int(shadow_settings["offset_y"]))),
-        "blur_radius": float(shadow_settings["blur_radius"]),
-        "shadow_gray": int(shadow_settings["shadow_gray"]),
-        "original": original,
+        "offset_x_pct": float(norm["offset_x_pct"]),
+        "offset_y_pct": float(norm["offset_y_pct"]),
+        "blur_pct": float(norm["blur_pct"]),
+        "shadow_gray": int(norm["shadow_gray"]),
+        "preview": preview_img,
         "shadow_mask": shadow_mask,
         "image_mask": image_mask,
+        "preview_scale": scale,
     }
 
+    def full_res_pixels() -> dict:
+        return shadow_settings_to_pixels(state, full_w, full_h)
+
+    def preview_shadow_params() -> tuple[int, int, float]:
+        px = shadow_settings_to_pixels(state, full_w, full_h)
+        s = state["preview_scale"]
+        return (
+            int(round(px["offset_x"] * s)),
+            int(round(px["offset_y"] * s)),
+            px["blur_radius"] * s,
+        )
+
     def recompute_preview() -> Image.Image:
-        shadow_layer = build_shadow_layer(
-            state["original"],
+        px, py, blur = preview_shadow_params()
+        shadow_layer, (pad_x, pad_y) = build_shadow_layer(
+            state["preview"],
             state["shadow_mask"],
-            state["offset_x"],
-            state["offset_y"],
-            state["blur_radius"],
+            px,
+            py,
+            blur,
             state["shadow_gray"],
         )
         result = shadow_layer.copy()
-        result.paste(state["original"], (0, 0), mask=state["image_mask"])
+        result.paste(state["preview"], (pad_x, pad_y), mask=state["image_mask"])
         return result
 
     def update_display() -> None:
         comp = recompute_preview()
-        preview = comp.resize(preview_size, Image.Resampling.LANCZOS)
         from PIL import ImageTk
-        photo = ImageTk.PhotoImage(preview)
+        photo = ImageTk.PhotoImage(comp)
         label.configure(image=photo)
         label.image = photo
 
     def on_offset_x(v: float) -> None:
-        state["offset_x"] = int(float(v))
+        state["offset_x_pct"] = float(v) / full_w
         update_display()
 
     def on_offset_y(v: float) -> None:
-        state["offset_y"] = int(float(v))
+        state["offset_y_pct"] = float(v) / full_h
         update_display()
 
     def on_blur(v: float) -> None:
-        state["blur_radius"] = float(v)
+        state["blur_pct"] = float(v) / min(full_w, full_h)
         update_display()
 
     def on_shadow_gray(v: float) -> None:
@@ -297,18 +414,23 @@ def run_editor(image_path: Path, settings_path: Path) -> None:
         update_display()
 
     def on_key(event: tk.Event) -> None:
+        px = full_res_pixels()
         if event.keysym == "Left":
-            state["offset_x"] = max(-SLIDER_OFFSET_RANGE, state["offset_x"] - ARROW_STEP)
-            slider_x.set(state["offset_x"])
+            px["offset_x"] = max(-offset_range_x, px["offset_x"] - arrow_step_x)
+            state["offset_x_pct"] = px["offset_x"] / full_w
+            slider_x.set(px["offset_x"])
         elif event.keysym == "Right":
-            state["offset_x"] = min(SLIDER_OFFSET_RANGE, state["offset_x"] + ARROW_STEP)
-            slider_x.set(state["offset_x"])
+            px["offset_x"] = min(offset_range_x, px["offset_x"] + arrow_step_x)
+            state["offset_x_pct"] = px["offset_x"] / full_w
+            slider_x.set(px["offset_x"])
         elif event.keysym == "Up":
-            state["offset_y"] = max(-SLIDER_OFFSET_RANGE, state["offset_y"] - ARROW_STEP)
-            slider_y.set(state["offset_y"])
+            px["offset_y"] = max(-offset_range_y, px["offset_y"] - arrow_step_y)
+            state["offset_y_pct"] = px["offset_y"] / full_h
+            slider_y.set(px["offset_y"])
         elif event.keysym == "Down":
-            state["offset_y"] = min(SLIDER_OFFSET_RANGE, state["offset_y"] + ARROW_STEP)
-            slider_y.set(state["offset_y"])
+            px["offset_y"] = min(offset_range_y, px["offset_y"] + arrow_step_y)
+            state["offset_y_pct"] = px["offset_y"] / full_h
+            slider_y.set(px["offset_y"])
         elif event.keysym in ("s", "Return"):
             save_result()
             return
@@ -318,19 +440,22 @@ def run_editor(image_path: Path, settings_path: Path) -> None:
         update_display()
 
     def save_result() -> None:
+        status_var.set("Saving full-resolution shadow…")
+        root.update_idletasks()
+        full_original = load_image(image_path)
+        px = full_res_pixels()
         out = composite_with_shadow(
-            state["original"],
-            state["offset_x"],
-            state["offset_y"],
-            state["blur_radius"],
-            state["shadow_gray"],
+            full_original,
+            px["offset_x"],
+            px["offset_y"],
+            px["blur_radius"],
+            px["shadow_gray"],
         )
-        stem = image_path.stem
-        out_path = image_path.parent / f"shadow_{stem}.png"
+        out_path = shadow_output_path(image_path)
         out.save(out_path)
-        save_shadow_settings(settings_path, state)
-        status_var.set(f"Saved: {out_path.name}")
-        root.after(3000, lambda: status_var.set("Press 's' or Enter to save | Arrow keys move shadow"))
+        save_shadow_settings(settings_path, state, image_width=full_w, image_height=full_h)
+        status_var.set(f"Saved: {out_path.name} ({out.size[0]}x{out.size[1]})")
+        root.after(5000, lambda: status_var.set("Press 's' or Enter to save | Arrow keys move shadow"))
 
     root = tk.Tk()
     root.title("Drop shadow editor")
@@ -342,50 +467,57 @@ def run_editor(image_path: Path, settings_path: Path) -> None:
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
 
-    # Preview
+    # Preview (already at PREVIEW_MAX scale)
     initial = recompute_preview()
-    preview_img = initial.resize(preview_size, Image.Resampling.LANCZOS)
     from PIL import ImageTk
-    photo = ImageTk.PhotoImage(preview_img)
+    photo = ImageTk.PhotoImage(initial)
     label = ttk.Label(main, image=photo)
     label.image = photo
     label.grid(row=0, column=0, columnspan=2, pady=(0, 10))
 
-    # Sliders
+    if scale < 1.0:
+        ttk.Label(
+            main,
+            text=f"Preview at {scale * 100:.0f}% — save writes full {full_w}x{full_h} output",
+        ).grid(row=6, column=0, columnspan=2, pady=(0, 4))
+
+    initial_px = full_res_pixels()
+
+    # Sliders (values shown/applied at full resolution, stored as fractions)
     ttk.Label(main, text="Offset X (left/right):").grid(row=1, column=0, sticky="w", pady=2)
     slider_x = ttk.Scale(
         main,
-        from_=-SLIDER_OFFSET_RANGE,
-        to=SLIDER_OFFSET_RANGE,
+        from_=-offset_range_x,
+        to=offset_range_x,
         orient=tk.HORIZONTAL,
         length=300,
         command=lambda v: on_offset_x(v),
     )
-    slider_x.set(state["offset_x"])
+    slider_x.set(initial_px["offset_x"])
     slider_x.grid(row=1, column=1, sticky="ew", pady=2)
 
     ttk.Label(main, text="Offset Y (up/down):").grid(row=2, column=0, sticky="w", pady=2)
     slider_y = ttk.Scale(
         main,
-        from_=-SLIDER_OFFSET_RANGE,
-        to=SLIDER_OFFSET_RANGE,
+        from_=-offset_range_y,
+        to=offset_range_y,
         orient=tk.HORIZONTAL,
         length=300,
         command=lambda v: on_offset_y(v),
     )
-    slider_y.set(state["offset_y"])
+    slider_y.set(initial_px["offset_y"])
     slider_y.grid(row=2, column=1, sticky="ew", pady=2)
 
     ttk.Label(main, text="Blur (diffusion):").grid(row=3, column=0, sticky="w", pady=2)
     slider_blur = ttk.Scale(
         main,
         from_=0,
-        to=100,
+        to=blur_max,
         orient=tk.HORIZONTAL,
         length=300,
         command=lambda v: on_blur(v),
     )
-    slider_blur.set(state["blur_radius"])
+    slider_blur.set(initial_px["blur_radius"])
     slider_blur.grid(row=3, column=1, sticky="ew", pady=2)
 
     ttk.Label(main, text="Shadow darkness:").grid(row=4, column=0, sticky="w", pady=2)
@@ -411,28 +543,49 @@ def run_editor(image_path: Path, settings_path: Path) -> None:
 
 def run_auto_accept(image_path: Path, settings_path: Path) -> None:
     """Save a shadow image using persisted settings (or defaults if missing)."""
-    shadow_settings = parse_shadow_settings(load_mesh_settings(settings_path))
-    offset_x = int(shadow_settings["offset_x"])
-    offset_y = int(shadow_settings["offset_y"])
-    blur_radius = float(shadow_settings["blur_radius"])
-    shadow_gray = int(shadow_settings["shadow_gray"])
+    allow_large_images()
+    with Image.open(image_path) as probe:
+        full_w, full_h = probe.size
+
+    mesh_settings = load_mesh_settings(settings_path)
+    raw_shadow = mesh_settings.get("shadow_settings")
+    norm = normalize_shadow_settings(raw_shadow)
+    shadow_settings = parse_shadow_settings(mesh_settings, full_w, full_h)
+
+    # Upgrade legacy pixel-only settings to proportional storage.
+    if isinstance(raw_shadow, dict) and "offset_x_pct" not in raw_shadow:
+        save_shadow_settings(
+            settings_path,
+            norm,
+            image_width=full_w,
+            image_height=full_h,
+        )
 
     original = load_image(image_path)
     out = composite_with_shadow(
         original,
-        offset_x,
-        offset_y,
-        blur_radius,
-        shadow_gray,
+        int(shadow_settings["offset_x"]),
+        int(shadow_settings["offset_y"]),
+        float(shadow_settings["blur_radius"]),
+        int(shadow_settings["shadow_gray"]),
     )
-    out_path = image_path.parent / f"shadow_{image_path.stem}.png"
+    out_path = shadow_output_path(image_path)
     out.save(out_path)
     print(f"Saved: {out_path.name}")
 
 
-def find_most_recent_mesh_render(folder: Path) -> Path | None:
-    """Find the most recent mesh_render_*.png in the given folder."""
-    renders = list(folder.glob("mesh_render_*.png"))
+def shadow_output_path(image_path: Path) -> Path:
+    """shadow_<stem>.png, or gpx_shadow_<rest>.png for gpx_mesh_render_* inputs."""
+    stem = image_path.stem
+    if stem.startswith("gpx_"):
+        return image_path.parent / f"gpx_shadow_{stem[len('gpx_'):]}.png"
+    return image_path.parent / f"shadow_{stem}.png"
+
+
+def find_most_recent_mesh_render(folder: Path, gpx: bool = False) -> Path | None:
+    """Find the most recent mesh_render_*.png (or gpx_mesh_render_*.png) in the folder."""
+    pattern = "gpx_mesh_render_*.png" if gpx else "mesh_render_*.png"
+    renders = list(folder.glob(pattern))
     if not renders:
         return None
     # Sort by modification time, most recent last
@@ -455,6 +608,11 @@ def main() -> int:
         action="store_true",
         help="Run non-interactively and save output using persisted shadow settings.",
     )
+    parser.add_argument(
+        "--gpx",
+        action="store_true",
+        help="Use the latest gpx_mesh_render_*.png and save as gpx_shadow_*.png.",
+    )
     args = parser.parse_args()
     
     # Build path to the mountain_mesh_data folder
@@ -466,9 +624,10 @@ def main() -> int:
         return 1
     
     # Find most recent mesh render
-    path = find_most_recent_mesh_render(mesh_folder)
+    path = find_most_recent_mesh_render(mesh_folder, gpx=args.gpx)
     if path is None:
-        print(f"Error: no mesh_render_*.png found in {mesh_folder}")
+        pattern = "gpx_mesh_render_*.png" if args.gpx else "mesh_render_*.png"
+        print(f"Error: no {pattern} found in {mesh_folder}")
         return 1
     
     print(f"Using: {path.name}")

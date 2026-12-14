@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>elev_maps - Current Architecture</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    --fg: #1f2328;
+    --muted: #57606a;
+    --bg: #ffffff;
+    --bg-alt: #f6f8fa;
+    --border: #d0d7de;
+    --accent: #0969da;
+    --stale: #b35900;
+    --stale-bg: #fff8e1;
+    --hot: #1a7f37;
+    --debug: #8250df;
+  }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; line-height: 1.5; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 32px 28px 80px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 22px; margin-top: 40px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+  h3 { font-size: 17px; margin-top: 28px; }
+  p, li { font-size: 14.5px; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  code { background: var(--bg-alt); padding: 1px 5px; border-radius: 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 20px; }
+  .toc { background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px; padding: 14px 22px; margin-bottom: 28px; }
+  .toc ol { margin: 6px 0 0; padding-left: 20px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px 22px; background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px; padding: 12px 18px; margin: 12px 0 24px; font-size: 13.5px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 8px; }
+  .swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--border); display: inline-block; }
+  .swatch.hot { background: #d4f5dc; border-color: var(--hot); }
+  .swatch.active { background: #ddeeff; border-color: var(--accent); }
+  .swatch.debug { background: #ece1ff; border-color: var(--debug); }
+  .swatch.stale { background: var(--stale-bg); border-color: var(--stale); }
+  .diagram { background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px; padding: 18px; margin: 14px 0 18px; overflow-x: auto; }
+  .note { background: #fff8e1; border-left: 4px solid var(--stale); padding: 10px 14px; border-radius: 4px; margin: 12px 0; font-size: 14px; }
+  .info { background: #e8f3ff; border-left: 4px solid var(--accent); padding: 10px 14px; border-radius: 4px; margin: 12px 0; font-size: 14px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin: 10px 0 18px; }
+  th, td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--bg-alt); }
+  tr.stale td { background: var(--stale-bg); }
+  tr.stale td.name { text-decoration: line-through; color: var(--stale); }
+  tr.hot td.name { color: var(--hot); font-weight: 600; }
+  tr.debug td.name { color: var(--debug); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--border); background: var(--bg-alt); color: var(--muted); }
+  .pill.hot { background: #d4f5dc; border-color: var(--hot); color: var(--hot); }
+  .pill.active { background: #ddeeff; border-color: var(--accent); color: var(--accent); }
+  .pill.debug { background: #ece1ff; border-color: var(--debug); color: var(--debug); }
+  .pill.stale { background: var(--stale-bg); border-color: var(--stale); color: var(--stale); }
+  .small { font-size: 12.5px; color: var(--muted); }
+  ul.tight { margin: 6px 0; }
+  ul.tight li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>elev_maps - Current Architecture</h1>
+<p class="subtitle">Read-only map of the codebase as it stands today. Stale and dormant items are tagged inline. The cleanup/refactor plan is a separate document.</p>
+
+<div class="toc">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#legend">How to read this</a></li>
+    <li><a href="#top">Top-level workstream map</a></li>
+    <li><a href="#ws1">Workstream 1 - Mountain perspective view</a></li>
+    <li><a href="#ws2">Workstream 2 - STL export</a></li>
+    <li><a href="#ws3">Workstream 3 - Top-down hillshade map</a></li>
+    <li><a href="#ws4">Workstream 4 - Blender experiment (dormant)</a></li>
+    <li><a href="#shared">Shared modules / cross-workstream overlap</a></li>
+    <li><a href="#table">File usage table</a></li>
+    <li><a href="#folders">Folder status</a></li>
+    <li><a href="#stale">Stale inventory and cleanup hints</a></li>
+  </ol>
+</div>
+
+<h2 id="legend">1. How to read this</h2>
+<div class="legend">
+  <span class="legend-item"><span class="swatch hot"></span>Hot - imported by 3+ files or central CLI hub</span>
+  <span class="legend-item"><span class="swatch active"></span>Active - in regular use</span>
+  <span class="legend-item"><span class="swatch debug"></span>Debug / ops tool</span>
+  <span class="legend-item"><span class="swatch stale"></span>Stale / orphan / dormant</span>
+</div>
+<ul class="tight">
+  <li>Solid arrow in diagrams = imports or main dataflow.</li>
+  <li>Dashed arrow = helper / utility relationship.</li>
+  <li>Dashed-stroke node = stale or dormant; the label includes the reason.</li>
+  <li>The repo has TWO base directories in practice: the repo root (configs, source) and an external runtime root at <code>/Volumes/sandisk1/data_cache/mountain_mesh_data/</code> that every mesh script writes to. This split is called out where it appears.</li>
+</ul>
+
+<h2 id="top">2. Top-level workstream map</h2>
+<p>Four workstreams, plus a small set of shared modules used by more than one. WS4 (Blender) currently has no Python in the repo - only saved artifacts.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart LR
+    subgraph WS1 [Workstream 1: Mountain Perspective View]
+        direction TB
+        IM[interactive_mesh.py]
+        DS[drop_shadow_editor.py]
+        AT[add_mountain_titles.py]
+        PM[place_mountain.py]
+        IM --> DS --> AT --> PM
+    end
+
+    subgraph WS2 [Workstream 2: STL Export]
+        direction TB
+        IM2["interactive_mesh.py --export-stl"]
+        RS[reduce_stl_mesh.py]
+        IM2 --> RS
+    end
+
+    subgraph WS3 [Workstream 3: Top-Down Hillshade Map]
+        direction TB
+        MM[maps_main.py]
+        MD[map_data.py]
+        ML[map_layers.py]
+        LC[location_configs.json]
+        LC --> MD --> MM --> ML
+    end
+
+    subgraph WS4 [Workstream 4: Blender experiment - dormant]
+        direction TB
+        BO["blender_output/_heightmap.npy + _render_config.json"]
+        NOTE["No .py in repo - generated externally"]
+        BO --- NOTE
+    end
+
+    subgraph SHARED [Shared / Overlap]
+        UT[utils.py]
+        DRU[dem_raster_utils.py]
+        EX[extract_dem_data.py]
+        MK[make_mockups.py]
+    end
+
+    UT --> MM
+    UT --> ML
+    UT --> EX
+    DRU --> IM
+    DRU --> DEN[denoise_dem.py]
+    DRU --> PP[pitkin_dem_postprocess.py]
+    EX --> IM
+    MK --> PM
+</pre>
+</div>
+<ul class="tight">
+  <li><strong>WS1 entry point:</strong> <code>python interactive_mesh.py &lt;location&gt; [radius|polygon]</code>, with batch wrapper <code>mountain_mesh_data/run_auto_pipeline.sh</code> (currently titles-only, mesh+shadow steps commented).</li>
+  <li><strong>WS3 entry point:</strong> edit the hardcoded <code>location</code> in <code>maps_main.py __main__</code> and run it. There is no shell wrapper.</li>
+  <li><strong>Cross-workstream overlap:</strong> <code>utils.py</code> and <code>dem_raster_utils.py</code> are the only modules imported by both pipelines. <code>extract_dem_data.py</code> is shared logically (USGS 3DEP fetcher) but only WS1 currently calls it.</li>
+</ul>
+
+<h2 id="ws1">3. Workstream 1 - Mountain perspective view</h2>
+<p>The richest pipeline in the repo. A polygon and a DEM produce a 3D PyVista shaded mesh render, which is then drop-shadowed, titled, and composited into room mockups. <code>mesh_settings.json</code> is the persistent state that links the stages.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart TB
+    POLY["mountain_mesh_data/&lt;loc&gt;/polygon.json"]
+    DEM["extracted_dem.tif (per-mountain)"]
+    MS["mesh_settings.json (shared state)"]
+
+    subgraph DEMPATH [DEM acquisition - pluggable]
+        EX["extract_dem_data.py - USGS 3DEP auto"]
+        PIT["pitkin_dem_pipeline.py + pitkin_lidar_tiles.py + pitkin_dem_postprocess.py"]
+        BUILD["build_aspen_1m_dem.py - multi-source merge"]
+        DEN[denoise_dem.py]
+    end
+
+    POLY --> EX
+    POLY --> PIT
+    POLY --> BUILD
+    EX --> DEM
+    PIT --> DEM
+    BUILD --> DEM
+    DEN --> DEM
+
+    DEM --> IM["interactive_mesh.py - PyVista 3D viewer"]
+    MS <--> IM
+    IM --> MR["mesh_render_*.png"]
+
+    MR --> DSE[drop_shadow_editor.py]
+    MS <--> DSE
+    DSE --> SH["shadow_mesh_render_*.png"]
+
+    SH --> AMT[add_mountain_titles.py]
+    MS <--> AMT
+    AMT --> TI["title_shadow_mesh_render_*.png"]
+
+    TI --> PM[place_mountain.py]
+    MK[make_mockups.py] --> PM
+    MASKS["~/Desktop/frame_masks/&lt;ratio&gt;/ - external"] --> PM
+    PM --> OUT["mountain_mesh_data/&lt;loc&gt;/&lt;ratio&gt;/*.png"]
+
+    DRU[dem_raster_utils.py] -.helper.-> IM
+    DRU -.helper.-> DEN
+    DRU -.helper.-> PIT
+
+    CMR["STALE: cleanup_mesh_render.py - orphan, no callers"]:::stale
+    INSP["inspect_dem_hillshade.py - QA only, xdem 2D hillshade"]
+
+    classDef stale stroke-dasharray: 4 4,opacity:0.65,fill:#fff8e1,stroke:#b35900
+</pre>
+</div>
+<div class="info">
+  <strong>Stage contract:</strong> each stage finds its input by glob pattern (latest mtime) in the location folder, reads/writes <code>mesh_settings.json</code>, and writes a timestamped output. There is no manifest. Filenames are the only coupling: <code>mesh_render_*</code> &rarr; <code>shadow_mesh_render_*</code> &rarr; <code>title_shadow_mesh_render_*</code>.
+</div>
+<div class="note">
+  <strong>External runtime root:</strong> every mesh script uses <code>BASE_DIR = /Volumes/sandisk1/data_cache/mountain_mesh_data/</code>. The repo's <code>mountain_mesh_data/&lt;loc&gt;/</code> only stores <code>mesh_settings.json</code> templates and (sometimes) <code>polygon.json</code>. Renders, STLs, and mockups never live in the repo.
+</div>
+
+<h2 id="ws2">4. Workstream 2 - STL export</h2>
+<p>STL export is a feature flag on <code>interactive_mesh.py</code>, not a separate pipeline. It writes a triangulated mesh alongside the PNG render. <code>reduce_stl_mesh.py</code> is an optional decimation post-step for 3D printing.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart LR
+    IM["interactive_mesh.py --export-stl"] --> STL["terrain_mesh_*.stl"]
+    STL --> RS["reduce_stl_mesh.py - decimation"]
+    RS --> STL2["reduced *.stl"]
+
+    NOTE1["STALE: aspn-stl/ - polygon.json only, typo of 'aspen', unused"]:::stale
+    NOTE2["DORMANT: timp/ - polygon.json only, no mesh_settings"]:::stale
+
+    classDef stale stroke-dasharray: 4 4,opacity:0.65,fill:#fff8e1,stroke:#b35900
+</pre>
+</div>
+<ul class="tight">
+  <li>The "STL workstream" was originally split out into the <code>aspn-stl/</code> folder. That folder now contains only a stripped polygon and is not referenced by any code.</li>
+  <li><code>timp/</code> looks like a draft start of a new mountain that was never finished - <code>polygon.json</code> only, no settings.</li>
+</ul>
+
+<h2 id="ws3">5. Workstream 3 - Top-down hillshade map</h2>
+<p>State- or region-scale hillshade posters. <code>maps_main.py</code> orchestrates DEM acquisition, water masking, state-boundary clipping, hillshade rendering (xdem) and printable export. Dead/duplicated variants are still in the repo and tagged below.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart TB
+    LC[location_configs.json]
+    MD["map_data.py - MapData"]
+    LC --> MD
+
+    subgraph CORE [Core pipeline]
+        MM["maps_main.py - generate_map / create_printable_map"]
+        ML[map_layers.py]
+        EL[ElevationLayer]
+        WL[WaterLayer]
+        SBL[StateBoundaryLayer]
+        ML --> EL
+        ML --> WL
+        ML --> SBL
+    end
+
+    MD --> MM
+    MM --> ML
+
+    subgraph EXT [External data]
+        USGS[USGS 3DEP ImageServer]
+        NHD["NHD / pygeohydro"]
+        NE["Natural Earth shapefiles - assets/reference_data/"]
+    end
+
+    EL --> USGS
+    WL --> NHD
+    SBL --> NE
+
+    MM --> DC["data_cache/&lt;Location&gt;/ - tiles, mosaics, pickles"]
+    MM --> OUT["output/ - *_hillshade.png, *_dem.tif, *_print.pdf, debug *.jpg"]
+
+    UT[utils.py] -.helpers.-> MM
+    UT -.helpers.-> ML
+
+    subgraph DEBUG [Debug / ops tools]
+        DM[debug_map.py]
+        DSTC[debug_stitch.py]
+        WLE["water_layer_explorer.py - edits location_configs.json"]
+        MFT["STALE: merge_final_tiles.py - one-off Oregon ops"]:::stale
+    end
+
+    SBL --> DM
+    SBL --> WLE
+    UT --> DSTC
+
+    subgraph DEAD [Stale / dead variants]
+        MMC["STALE: maps_main copy.py - dead duplicate"]:::stale
+        MT["STALE: maps_testing.py - pre-refactor monolith"]:::stale
+        TH["STALE: test_hillshade_methods.py - experiment, runs on import"]:::stale
+        TF["STALE: test_fonts.py - one-off"]:::stale
+        ROOTPOLY["STALE: polygon.json (root) - orphan"]:::stale
+    end
+
+    classDef stale stroke-dasharray: 4 4,opacity:0.65,fill:#fff8e1,stroke:#b35900
+</pre>
+</div>
+<ul class="tight">
+  <li><strong>Config inheritance</strong> in <code>location_configs.json</code>: every entry inherits from <code>"default"</code> (water color, shadow, cache flags), then sets <code>type</code> = <code>state</code> | <code>coordinates</code> | <code>center_point</code> and per-location overrides.</li>
+  <li><strong>Cache layout</strong> under <code>data_cache/&lt;Location&gt;/</code>: per-tile GeoTIFFs in <code>elevation_dem/tiles/</code>, merged mosaic in <code>elevation_dem/</code>, plus pickled hillshade/shadow/water arrays for re-runs.</li>
+  <li><strong>Debug tools</strong> are still useful: <code>debug_map.py</code> visualizes tile coverage and validates tiles; <code>debug_stitch.py</code> finds problem tiles and can interactively delete them; <code>water_layer_explorer.py</code> is the only way to author <code>water_layer_config</code> entries today.</li>
+  <li><strong>Dead code paths inside <code>maps_main.py</code>:</strong> <code>create_ray_traced_hillshade</code> is imported but never invoked; the <code>hillshade_type="rvt"</code> branch contains a hardcoded <code>[12000:14000]</code> array slice and writes test PNGs.</li>
+</ul>
+
+<h2 id="ws4">6. Workstream 4 - Blender experiment (dormant)</h2>
+<p>An external Blender session was used to render a clay-style top-down view of a mesh-style DEM. The repo only contains the artifacts; there is no <code>.py</code> in the repo that produces or consumes them.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart LR
+    HEIGHT["blender_output/_heightmap.npy - normalized DEM, 2671x4000"]
+    CFG["blender_output/_render_config.json - sun, materials, resolution"]
+    CFG -.refs.-> EXTDEM["mountain_mesh_data/glacier-peak/extracted_dem.tif (referenced from config)"]
+    HEIGHT --> BLENDER["External Blender script (NOT in repo)"]
+    CFG --> BLENDER
+    BLENDER --> RENDERS["blender_output/clay_render_grayscale.png + clay_render_rgb.png"]
+
+    classDef ext stroke-dasharray: 4 4,opacity:0.7
+    class BLENDER ext
+</pre>
+</div>
+<ul class="tight">
+  <li><code>_render_config.json</code> points at a glacier-peak DEM that was generated by WS1.</li>
+  <li>Parallel to <code>create_ray_traced_hillshade()</code> in <code>utils.py</code> and <code>test_hillshade_methods.py::ray_trace_test()</code> - those try to do the same thing inside PyVista. None of the three are wired into the active pipelines.</li>
+  <li>Either the Blender exporter script needs to be brought into the repo, or this should be archived as a one-off experiment.</li>
+</ul>
+
+<h2 id="shared">7. Shared modules / cross-workstream overlap</h2>
+<p>The only true cross-workstream code is in <code>utils.py</code> and <code>dem_raster_utils.py</code>. Everything else is workstream-specific.</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart LR
+    subgraph SHARED [Shared modules]
+        UT[utils.py]
+        DRU[dem_raster_utils.py]
+        EX[extract_dem_data.py]
+        MK[make_mockups.py]
+    end
+
+    subgraph WS1USERS [Workstream 1 users]
+        IM[interactive_mesh.py]
+        DEN[denoise_dem.py]
+        PP[pitkin_dem_postprocess.py]
+        PM[place_mountain.py]
+    end
+
+    subgraph WS3USERS [Workstream 3 users]
+        MM[maps_main.py]
+        ML[map_layers.py]
+        DSTC[debug_stitch.py]
+    end
+
+    UT --> MM
+    UT --> ML
+    UT --> EX
+    UT --> DSTC
+    UT --> INSP[inspect_dem_hillshade.py]
+
+    DRU --> IM
+    DRU --> DEN
+    DRU --> PP
+
+    EX --> IM
+    MK --> PM
+</pre>
+</div>
+<ul class="tight">
+  <li><code>utils.py</code> mixes geospatial helpers (<code>bbox_to_land_area</code>, <code>land_area_to_resolution</code>, <code>reproject_to_web_mercator</code>, <code>format_bbox_string</code>) with rendering helpers (<code>create_extrusion_shadow</code>, <code>create_ray_traced_hillshade</code>). A cleanup should split it.</li>
+  <li><code>dem_raster_utils.py</code> is a focused library: nodata fill, despike, denoise, smooth in ground meters. Cleanly reusable.</li>
+  <li><code>extract_dem_data.py</code> is the USGS 3DEP fetcher. Currently used by WS1 only, but it's the same data source as <code>map_layers.ElevationLayer</code> in WS3 - they could converge.</li>
+  <li><code>make_mockups.py</code> is invoked via subprocess from <code>place_mountain.py</code>. It's a CLI tool, not an importable library.</li>
+</ul>
+
+<h2 id="table">8. File usage table</h2>
+<p>Every <code>.py</code> and orchestration <code>.sh</code> in the repo, classified. The "Imported by" count is internal-repo imports only (external libs ignored). "CLI" means the file has its own runnable entry point.</p>
+<table>
+  <thead>
+    <tr>
+      <th>File</th>
+      <th>Workstream</th>
+      <th>Imported by</th>
+      <th>CLI / wrapper</th>
+      <th>Status</th>
+      <th>Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr class="hot"><td class="name">utils.py</td><td>WS1, WS3</td><td>5 (maps_main, map_layers, extract_dem_data, debug_stitch, inspect_dem_hillshade)</td><td>no</td><td><span class="pill hot">hot</span></td><td>Mixed-bag helpers. Split into geo + render in cleanup.</td></tr>
+    <tr class="hot"><td class="name">map_layers.py</td><td>WS3</td><td>4 (maps_main, map_data, debug_map, water_layer_explorer)</td><td>no</td><td><span class="pill hot">hot</span></td><td>ElevationLayer / WaterLayer / StateBoundaryLayer.</td></tr>
+    <tr class="hot"><td class="name">dem_raster_utils.py</td><td>WS1</td><td>3 (interactive_mesh, denoise_dem, pitkin_dem_postprocess)</td><td>no</td><td><span class="pill hot">hot</span></td><td>Focused library; clean.</td></tr>
+    <tr class="hot"><td class="name">interactive_mesh.py</td><td>WS1, WS2</td><td>0</td><td>CLI + run_auto_pipeline.sh, run_meshes.sh</td><td><span class="pill hot">hot</span></td><td>Central viewer + STL export. ~1330 lines.</td></tr>
+    <tr class="active"><td class="name">maps_main.py</td><td>WS3</td><td>0</td><td>CLI (hardcoded location in __main__)</td><td><span class="pill active">active</span></td><td>~1140 lines; orchestration + algorithms + printable export all mixed.</td></tr>
+    <tr class="active"><td class="name">map_data.py</td><td>WS3</td><td>1 (water_layer_explorer)</td><td>no</td><td><span class="pill active">active</span></td><td>MapData dataclass + config inheritance.</td></tr>
+    <tr class="active"><td class="name">extract_dem_data.py</td><td>WS1 (logically WS3 too)</td><td>1 (interactive_mesh)</td><td>standalone test main</td><td><span class="pill active">active</span></td><td>USGS 3DEP fetcher. Standalone main has hardcoded Brighton polygon.</td></tr>
+    <tr class="active"><td class="name">drop_shadow_editor.py</td><td>WS1</td><td>0</td><td>CLI + run_shadows.sh, run_auto_pipeline.sh</td><td><span class="pill active">active</span></td><td>Tkinter GUI + --auto-accept batch mode.</td></tr>
+    <tr class="active"><td class="name">add_mountain_titles.py</td><td>WS1</td><td>0</td><td>CLI + run_auto_pipeline.sh</td><td><span class="pill active">active</span></td><td>--title required.</td></tr>
+    <tr class="active"><td class="name">place_mountain.py</td><td>WS1</td><td>0</td><td>CLI + run_place_mockups.sh</td><td><span class="pill active">active</span></td><td>Subprocess to make_mockups.py. Hardcoded ~/Desktop/frame_masks/.</td></tr>
+    <tr class="active"><td class="name">make_mockups.py</td><td>WS1</td><td>0 (subprocess from place_mountain)</td><td>CLI</td><td><span class="pill active">active</span></td><td>Magenta-mask compositing.</td></tr>
+    <tr class="active"><td class="name">denoise_dem.py</td><td>WS1</td><td>0</td><td>CLI</td><td><span class="pill active">active</span></td><td>Aspen DEM cleaning.</td></tr>
+    <tr class="active"><td class="name">build_aspen_1m_dem.py</td><td>WS1</td><td>0</td><td>CLI</td><td><span class="pill active">active</span></td><td>Multi-source 1m merge (AWS USGS 1m + Pitkin + USGS 3m backup).</td></tr>
+    <tr class="active"><td class="name">pitkin_dem_pipeline.py</td><td>WS1</td><td>0</td><td>CLI + run_pitkin_dem_pipeline.sh, run_pitkin_full_replace.sh</td><td><span class="pill active">active</span></td><td>LAS &rarr; 1m GeoTIFF.</td></tr>
+    <tr class="active"><td class="name">pitkin_lidar_tiles.py</td><td>WS1</td><td>0</td><td>CLI + run_pitkin_tile_query.sh</td><td><span class="pill active">active</span></td><td>Pitkin tile name lookup.</td></tr>
+    <tr class="active"><td class="name">pitkin_dem_postprocess.py</td><td>WS1</td><td>0</td><td>CLI</td><td><span class="pill active">active</span></td><td>Smooth + grid-match to USGS reference.</td></tr>
+    <tr class="active"><td class="name">reduce_stl_mesh.py</td><td>WS2</td><td>0</td><td>CLI</td><td><span class="pill active">active</span></td><td>STL decimation post-step.</td></tr>
+    <tr class="debug"><td class="name">debug_map.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill debug">debug</span></td><td>Tile-coverage visualization for large states.</td></tr>
+    <tr class="debug"><td class="name">debug_stitch.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill debug">debug</span></td><td>Stitch diagnostics; can interactively delete bad tiles.</td></tr>
+    <tr class="debug"><td class="name">water_layer_explorer.py</td><td>WS3</td><td>0</td><td>Tkinter app (hardcoded location_name)</td><td><span class="pill debug">debug</span></td><td>Authors water_layer_config in location_configs.json.</td></tr>
+    <tr class="debug"><td class="name">inspect_dem_hillshade.py</td><td>QA bridge</td><td>0</td><td>CLI</td><td><span class="pill debug">debug</span></td><td>xdem 2D hillshade for any GeoTIFF; sanity-check DEM vs render.</td></tr>
+    <tr class="stale"><td class="name">maps_main copy.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill stale">stale</span></td><td>Dead duplicate of an early <code>maps_main.py</code>.</td></tr>
+    <tr class="stale"><td class="name">maps_testing.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill stale">stale</span></td><td>Pre-refactor monolith; logic now in map_layers + utils.</td></tr>
+    <tr class="stale"><td class="name">cleanup_mesh_render.py</td><td>WS1</td><td>0</td><td>CLI</td><td><span class="pill stale">stale</span></td><td>Orphan utility; superseded by drop_shadow_editor's mask logic.</td></tr>
+    <tr class="stale"><td class="name">test_hillshade_methods.py</td><td>WS3</td><td>0</td><td>runs on import</td><td><span class="pill stale">stale</span></td><td>Sandbox script with hardcoded Utah path; no <code>__main__</code> guard.</td></tr>
+    <tr class="stale"><td class="name">test_fonts.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill stale">stale</span></td><td>One-off font preview generator.</td></tr>
+    <tr class="stale"><td class="name">merge_final_tiles.py</td><td>WS3</td><td>0</td><td>CLI</td><td><span class="pill stale">stale</span></td><td>One-off Oregon batch merge with hardcoded paths.</td></tr>
+    <tr class="stale"><td class="name">polygon.json (root)</td><td>-</td><td>0</td><td>n/a</td><td><span class="pill stale">stale</span></td><td>Orphan; per-mountain polygons live under <code>mountain_mesh_data/&lt;loc&gt;/</code>.</td></tr>
+    <tr class="active"><td class="name">setup_env.sh</td><td>infra</td><td>n/a</td><td>shell</td><td><span class="pill active">active</span></td><td>Conda env recipe (rvt_env). Currently only inline notes; not idempotent.</td></tr>
+    <tr class="active"><td class="name">run_pitkin_dem_pipeline.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill active">active</span></td><td>Wraps pitkin_dem_pipeline.py.</td></tr>
+    <tr class="active"><td class="name">run_pitkin_tile_query.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill active">active</span></td><td>Wraps pitkin_lidar_tiles.py.</td></tr>
+    <tr class="active"><td class="name">run_pitkin_full_replace.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill active">active</span></td><td>Full Pitkin LAS &rarr; merge &rarr; replace aspen DEM.</td></tr>
+    <tr class="active"><td class="name">mountain_mesh_data/run_place_mockups.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill active">active</span></td><td>Batch place_mountain for shasta/washington/pikes-peak at 5x4.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_meshes.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill stale">stale</span></td><td>Targets cayambe/chimborazo/cotopaxi - no folders in repo for those.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_shadows.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill stale">stale</span></td><td>Same Ecuador set as run_meshes.sh.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_auto_pipeline.sh</td><td>WS1</td><td>n/a</td><td>shell</td><td><span class="pill stale">stale</span></td><td>Mesh + shadow steps commented out; only title step active.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="folders">9. Folder status</h2>
+<div class="diagram">
+<pre class="mermaid">
+flowchart TB
+    subgraph ACTIVE [Active folders]
+        REPO["repo root - all .py + .sh"]
+        MMD["mountain_mesh_data/&lt;loc&gt;/ - per-location config templates (mesh_settings.json, polygon.json)"]
+        ASSETS["assets/reference_data/ - Natural Earth shapefiles (binaries expected locally)"]
+        DCACHE["data_cache/ - tile and mosaic cache (gitignored)"]
+        OUTPUT["output/ - final hillshades, debug PNGs, prints"]
+    end
+
+    subgraph SEMI [Semi-active]
+        BLENDER["blender_output/ - 4 files; no .py producer in repo"]
+    end
+
+    subgraph DEAD [Stale / dormant]
+        ASPNSTL["mountain_mesh_data/aspn-stl/ - polygon.json only, typo of 'aspen', unused"]:::stale
+        TIMP["mountain_mesh_data/timp/ - polygon.json only, never wired"]:::stale
+        RUNTIME["/Volumes/sandisk1/data_cache/mountain_mesh_data/ - external runtime root, not in repo, hardcoded BASE_DIR in every mesh script"]:::ext
+    end
+
+    classDef stale stroke-dasharray: 4 4,opacity:0.65,fill:#fff8e1,stroke:#b35900
+    classDef ext stroke-dasharray: 6 3,fill:#e8f3ff,stroke:#0969da
+</pre>
+</div>
+<div class="info">
+  <strong>The base-dir split</strong> is one of the biggest architectural smells. Scripts assume <code>/Volumes/sandisk1/data_cache/mountain_mesh_data/&lt;loc&gt;/</code> exists and contains the DEM + renders, while the repo's <code>mountain_mesh_data/&lt;loc&gt;/</code> only holds JSON. A cleanup should pick a single base-dir convention (likely env var driven) and document the per-location contract.
+</div>
+<h3>Per-location folders in the repo</h3>
+<p>Nineteen mountain folders contain a <code>mesh_settings.json</code> template:</p>
+<p class="small">alta-bird, aspen, breck, brighton, crater-lake, crystal-mi, denali, glacier-peak, mt-hood, mt-jefferson, mt-rainier, mt-shasta, mt-sthelens, mt-washington, mt-whitney, pikes-peak, solitude, tetons, three-sisters.</p>
+<p>Plus three "polygon-only" folders that are not wired into anything:</p>
+<ul class="tight">
+  <li><code>aspen/</code> - full set: <code>mesh_settings.json</code>, <code>polygon.json</code>, <code>pitkin_tiles.csv</code> (only place that has <code>polygon.json</code> in addition to settings).</li>
+  <li><code>aspn-stl/</code> - <span class="pill stale">stale</span> simpler 6-vertex polygon, no settings, never referenced.</li>
+  <li><code>timp/</code> - <span class="pill stale">dormant</span> polygon only, no settings, not in any shell script.</li>
+</ul>
+
+<h2 id="stale">10. Stale inventory and cleanup hints</h2>
+<p>Consolidated list. None of these are recommendations to delete yet - they're observations to argue against during the cleanup plan.</p>
+
+<h3>Files</h3>
+<table>
+  <thead><tr><th>File</th><th>Why stale</th><th>Suggested disposition</th></tr></thead>
+  <tbody>
+    <tr class="stale"><td class="name">maps_main copy.py</td><td>Dead duplicate of an old <code>maps_main.py</code>. Imports <code>map_layers</code> + <code>utils</code> only; no unique logic.</td><td>Delete.</td></tr>
+    <tr class="stale"><td class="name">maps_testing.py</td><td>Pre-refactor monolith. All useful logic migrated to <code>map_layers.py</code> and <code>utils.py</code>.</td><td>Delete after diff-review against <code>utils.land_area_to_resolution</code>.</td></tr>
+    <tr class="stale"><td class="name">cleanup_mesh_render.py</td><td>Orphan utility, no callers. Mask logic now lives in <code>drop_shadow_editor.build_image_mask()</code>.</td><td>Delete.</td></tr>
+    <tr class="stale"><td class="name">test_hillshade_methods.py</td><td>Sandbox script with hardcoded path; runs on import (no <code>__main__</code> guard). Was used to compare hillshade algorithms.</td><td>Either gate behind <code>if __name__ == "__main__":</code> and document, or delete.</td></tr>
+    <tr class="stale"><td class="name">test_fonts.py</td><td>One-off font preview for printable map title.</td><td>Delete or move under a <code>scripts/oneoff/</code> folder.</td></tr>
+    <tr class="stale"><td class="name">merge_final_tiles.py</td><td>One-off Oregon ops with hardcoded <code>/Volumes/sandisk1/...</code> paths and a fixed downsample factor.</td><td>Delete; if generic batch-merge is wanted, fold into <code>map_layers.ElevationLayer</code>.</td></tr>
+    <tr class="stale"><td class="name">polygon.json (root)</td><td>Orphan Big Sky polygon; not referenced anywhere.</td><td>Delete.</td></tr>
+  </tbody>
+</table>
+
+<h3>Folders</h3>
+<table>
+  <thead><tr><th>Folder</th><th>Why stale</th><th>Suggested disposition</th></tr></thead>
+  <tbody>
+    <tr class="stale"><td class="name">mountain_mesh_data/aspn-stl/</td><td>Typo of "aspen", only contains a stripped <code>polygon.json</code>, not referenced.</td><td>Delete.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/timp/</td><td>Polygon only, no settings, not in any shell script.</td><td>Delete or finish wiring.</td></tr>
+  </tbody>
+</table>
+
+<h3>Shell scripts</h3>
+<table>
+  <thead><tr><th>Script</th><th>Why stale</th><th>Suggested disposition</th></tr></thead>
+  <tbody>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_meshes.sh</td><td>Targets <code>cayambe</code>, <code>chimborazo</code>, <code>cotopaxi</code> - no folders in repo. Other mountains commented out.</td><td>Replace with parameterized batch runner.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_shadows.sh</td><td>Same Ecuador targets as <code>run_meshes.sh</code>.</td><td>Same.</td></tr>
+    <tr class="stale"><td class="name">mountain_mesh_data/run_auto_pipeline.sh</td><td>Mesh + shadow stages commented out; only title stage runs. Hardcoded titles for the same Ecuador set.</td><td>Rewrite as a real end-to-end pipeline once the stages are clean.</td></tr>
+  </tbody>
+</table>
+
+<h3>Inside otherwise-active files</h3>
+<ul class="tight">
+  <li><code>maps_main.py::create_hillshade()</code> has an <code>hillshade_type="rvt"</code> branch with hardcoded array slicing (<code>[12000:14000]</code>) and writes test PNGs - dead path.</li>
+  <li><code>maps_main.py</code> imports <code>create_ray_traced_hillshade</code> from <code>utils.py</code> but never calls it.</li>
+  <li><code>extract_dem_data.py</code>'s standalone <code>main()</code> hardcodes a Brighton polygon and writes to <code>standalone/extracted_dem.tif</code> - useful as a smoke test, not as production behavior.</li>
+  <li><code>mesh_settings.json::dem_path</code> values across the repo's mountain folders point at repo-relative paths, while runtime uses <code>/Volumes/sandisk1/...</code>. The two coexist by accident.</li>
+  <li><code>setup_env.sh</code> is comments-only ("run in order"); not executable as a script.</li>
+</ul>
+
+<h3>Three "convergence opportunities" for the cleanup plan</h3>
+<ol>
+  <li><strong>Single DEM acquisition layer.</strong> WS1 (<code>extract_dem_data.py</code>) and WS3 (<code>map_layers.ElevationLayer</code>) both fetch from USGS 3DEP with similar tile-and-merge logic. They could share a single fetcher with two consumers.</li>
+  <li><strong>Single hillshade backend.</strong> Today there's xdem (<code>maps_main.create_hillshade</code>), PyVista shaded mesh (<code>interactive_mesh.py</code>), PyVista ray-trace (<code>utils.create_ray_traced_hillshade</code>, <code>test_hillshade_methods.ray_trace_test</code>), an external Blender path, and a half-finished RVT branch. Pick a small set of named backends and gate them with a config flag.</li>
+  <li><strong>Single base-dir convention.</strong> Replace the implicit <code>/Volumes/sandisk1/data_cache/mountain_mesh_data/</code> with an env var (e.g. <code>ELEV_MAPS_DATA_ROOT</code>) and a documented per-location folder contract that both workstreams obey.</li>
+</ol>
+
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, theme: 'default', flowchart: { htmlLabels: true, curve: 'basis' } });
+</script>
+
+</div>
+</body>
+</html>

@@ -18,15 +18,16 @@ Controls:
 import argparse
 import json
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pyvista as pv
 import rasterio
-from rasterio.warp import transform_geom
+from rasterio.warp import transform as warp_transform, transform_geom
 from PIL import Image
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 from shapely.geometry import Polygon, mapping, shape
 
 from dem_raster_utils import fill_invalid_nearest
@@ -73,6 +74,33 @@ def resolve_dem_path(location_dir: Path) -> Path:
     return default
 
 
+TRAIL_COLOR = (233, 95, 42)  # burnt orange
+
+
+def load_gpx_tracks(gpx_path: Path) -> list[np.ndarray]:
+    """Parse a GPX file into a list of (N, 2) lon/lat arrays (one per trkseg / rte)."""
+    root = ET.parse(gpx_path).getroot()
+
+    def local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    segments: list[np.ndarray] = []
+    for elem in root.iter():
+        name = local(elem.tag)
+        if name not in ("trkseg", "rte"):
+            continue
+        pts = [
+            (float(p.get("lon")), float(p.get("lat")))
+            for p in elem
+            if local(p.tag) in ("trkpt", "rtept")
+            and p.get("lon") is not None
+            and p.get("lat") is not None
+        ]
+        if len(pts) >= 2:
+            segments.append(np.asarray(pts, dtype=np.float64))
+    return segments
+
+
 class InteractiveMeshViewer:
     def __init__(
         self,
@@ -82,17 +110,44 @@ class InteractiveMeshViewer:
         *,
         dem_path: Path | None = None,
         vertical_bias_percent: float = 0.0,
-        render_max_dimension: int = 8192,
-        render_max_mesh_dimension: int = 8000,
+        render_max_dimension: int = 16384,
+        render_max_mesh_dimension: int | None = None,
+        min_pixel_size_m: float | None = None,
+        gpx_path: Path | None = None,
+        gpx_width_m: float | None = None,
     ):
         self.location_dir = location_dir
+        self.gpx_path = gpx_path
+        self.gpx_width_m = (
+            float(gpx_width_m) if gpx_width_m is not None and gpx_width_m > 0 else None
+        )
+        self.gpx_segments_lonlat: list[np.ndarray] = []
+        if gpx_path is not None:
+            self.gpx_segments_lonlat = load_gpx_tracks(gpx_path)
+            n_pts = sum(len(s) for s in self.gpx_segments_lonlat)
+            print(
+                f"Loaded GPX: {gpx_path} "
+                f"({len(self.gpx_segments_lonlat)} segment(s), {n_pts} points)"
+            )
+            if not self.gpx_segments_lonlat:
+                print("  Warning: GPX contained no usable track/route points.")
+        self.trail_actor = None
         self.polygon_coords = polygon_coords
         self.method = method
 
         self.dem_path = dem_path if dem_path is not None else resolve_dem_path(location_dir)
         self.vertical_bias_percent = float(vertical_bias_percent)
         self.render_max_dimension = int(render_max_dimension)
-        self.render_max_mesh_dimension = int(render_max_mesh_dimension)
+        self.render_max_mesh_dimension = (
+            int(render_max_mesh_dimension)
+            if render_max_mesh_dimension is not None and render_max_mesh_dimension > 0
+            else None
+        )
+        self.min_pixel_size_m = (
+            float(min_pixel_size_m)
+            if min_pixel_size_m is not None and min_pixel_size_m > 0
+            else None
+        )
         self.settings_file = location_dir / "mesh_settings.json"
         
         self.dem_data = None
@@ -152,8 +207,13 @@ class InteractiveMeshViewer:
         _dem_invalid_to_nan(self.dem_data, src_nodata)
         
         original_shape = self.dem_data.shape
-        
-        # Downsample if DEM is too large for interactive mesh viewing
+
+        # First, coarsen to honor min ground-resolution (m/px) if requested.
+        self.dem_data, self.transform = self._apply_min_pixel_size(
+            self.dem_data, self.transform, self.crs
+        )
+
+        # Then downsample further if still too large for interactive mesh viewing
         current_max = max(self.dem_data.shape)
         if current_max > max_mesh_dimension:
             from scipy.ndimage import zoom
@@ -235,22 +295,91 @@ class InteractiveMeshViewer:
         geom = transform_geom("EPSG:4326", self.crs, mapping(polygon))
         return shape(geom)
 
-    def _meters_per_pixel_xy(self) -> tuple[float, float]:
-        """East/north pixel spacing in meters (elevation is meters in typical DEMs)."""
-        if self.crs is not None and self.crs.is_geographic:
-            center_lat = (self.bounds.top + self.bounds.bottom) / 2
+    @staticmethod
+    def _pixel_size_xy_meters(transform, crs, height: int) -> tuple[float, float]:
+        """East/north pixel spacing in meters for any (transform, crs).
+
+        ``height`` is the array's row count, used to estimate center latitude
+        when the CRS is geographic (so we don't depend on stale ``self.bounds``).
+        """
+        if crs is not None and crs.is_geographic:
+            center_lat = transform.f + transform.e * (height / 2.0)
             deg_to_m_lat = 111320.0
             deg_to_m_lon = 111320.0 * np.cos(np.radians(center_lat))
-            return abs(self.transform.a) * deg_to_m_lon, abs(self.transform.e) * deg_to_m_lat
+            return abs(transform.a) * deg_to_m_lon, abs(transform.e) * deg_to_m_lat
         try:
             from pyproj import CRS as PyProjCRS
 
-            p = PyProjCRS.from_user_input(self.crs)
+            p = PyProjCRS.from_user_input(crs)
             unit = (p.axis_info[0].unit_name or "metre").lower()
             m_per_u = 0.304800609601219 if "foot" in unit else 1.0
-            return abs(self.transform.a) * m_per_u, abs(self.transform.e) * m_per_u
+            return abs(transform.a) * m_per_u, abs(transform.e) * m_per_u
         except Exception:
-            return abs(self.transform.a), abs(self.transform.e)
+            return abs(transform.a), abs(transform.e)
+
+    def _meters_per_pixel_xy(self) -> tuple[float, float]:
+        """East/north pixel spacing in meters (elevation is meters in typical DEMs)."""
+        return self._pixel_size_xy_meters(
+            self.transform, self.crs, self.dem_data.shape[0]
+        )
+
+    def _apply_min_pixel_size(
+        self,
+        dem: np.ndarray,
+        transform,
+        crs,
+    ) -> tuple[np.ndarray, "object"]:
+        """Coarsen ``dem`` so each cell spans at least ``self.min_pixel_size_m`` meters.
+
+        No-op when the target is unset/non-positive or the source is already
+        coarser than the target. Works for projected and geographic CRS.
+        Returns the (possibly new) ``(dem, transform)`` pair.
+        """
+        target = self.min_pixel_size_m
+        if target is None or target <= 0:
+            return dem, transform
+
+        px_m_x, px_m_y = self._pixel_size_xy_meters(transform, crs, dem.shape[0])
+        src_px = max(px_m_x, px_m_y)
+        if src_px <= 0:
+            print(
+                f"  Warning: could not determine pixel size in meters "
+                f"(transform.a={transform.a}); skipping --min-pixel-size-m."
+            )
+            return dem, transform
+        if src_px >= target:
+            return dem, transform
+
+        from affine import Affine
+        from scipy.ndimage import zoom
+
+        scale_factor = src_px / target  # < 1 → downsample
+        new_h = max(1, int(round(dem.shape[0] * scale_factor)))
+        new_w = max(1, int(round(dem.shape[1] * scale_factor)))
+        actual_scale_y = new_h / dem.shape[0]
+        actual_scale_x = new_w / dem.shape[1]
+        eff_px_y = px_m_y / actual_scale_y
+        eff_px_x = px_m_x / actual_scale_x
+
+        print(
+            f"  Coarsening DEM to min cell size {target} m: "
+            f"{dem.shape[1]}x{dem.shape[0]} "
+            f"({px_m_x:.2f}x{px_m_y:.2f} m/px) -> "
+            f"{new_w}x{new_h} "
+            f"(~{eff_px_x:.2f}x{eff_px_y:.2f} m/px)"
+        )
+
+        # zoom() propagates NaN; that's fine (matches the other downsample path).
+        coarse = zoom(dem, (actual_scale_y, actual_scale_x), order=1, mode="nearest")
+        new_transform = Affine(
+            transform.a / actual_scale_x,
+            transform.b,
+            transform.c,
+            transform.d,
+            transform.e / actual_scale_y,
+            transform.f,
+        )
+        return coarse, new_transform
 
     def _create_polygon_mask(self, erode_pixels: int = 2) -> np.ndarray:
         """Create a boolean mask from polygon coordinates.
@@ -281,8 +410,8 @@ class InteractiveMeshViewer:
         
         return mask
         
-    def _create_mesh(self):
-        """Create PyVista mesh from DEM data with current smoothing."""
+    def _smoothed_elevation(self) -> np.ndarray:
+        """DEM with hole fill + gaussian smoothing applied (NaN where invalid)."""
         elev = np.asarray(self.dem_data, dtype=np.float32)
         mx = float(self.params.get("hole_fill_max_px", 0.0))
         if mx > 0.0:
@@ -300,12 +429,18 @@ class InteractiveMeshViewer:
             smoothed = np.where(valid, smoothed, np.nan)
         else:
             smoothed = elev
-        
+        return smoothed
+
+    def _create_mesh(self, smoothed: np.ndarray | None = None):
+        """Create PyVista mesh from DEM data with current smoothing."""
+        if smoothed is None:
+            smoothed = self._smoothed_elevation()
+
         # Create coordinate grids in real-world units (meters)
         nrows, ncols = smoothed.shape
-        
+
         pixel_width_m, pixel_height_m = self._meters_per_pixel_xy()
-        
+
         # Create coordinate grids in meters
         x = np.linspace(0, ncols * pixel_width_m, ncols)
         y = np.linspace(0, nrows * pixel_height_m, nrows)
@@ -341,9 +476,198 @@ class InteractiveMeshViewer:
                 "Check that polygon.json (WGS84) overlaps the DEM extent, "
                 "or that the DEM CRS matches your workflow."
             )
-        
+
         return mesh
-    
+
+    def _trail_width_m(self, smoothed: np.ndarray) -> float:
+        """Ribbon full width in meters: explicit or ~0.5% of the larger mesh extent."""
+        if self.gpx_width_m is not None:
+            return self.gpx_width_m
+        nrows, ncols = smoothed.shape
+        pw, ph = self._meters_per_pixel_xy()
+        return 0.005 * max(ncols * pw, nrows * ph)
+
+    def _create_trail(self, smoothed: np.ndarray):
+        """Drape GPX segments on the terrain as a flat ribbon extruded straight up.
+
+        Each sample gets left/right edge points offset horizontally
+        (perpendicular to the path); each edge is sampled on the surface,
+        then the ribbon is extruded upward by ``height`` to form a solid band.
+        Returns an unrotated PolyData in ``_create_mesh``'s frame, or None.
+        """
+        if not self.gpx_segments_lonlat:
+            return None
+        from scipy.ndimage import gaussian_filter1d
+
+        nrows, ncols = smoothed.shape
+        pw, ph = self._meters_per_pixel_xy()
+        # Spacing used by np.linspace in _create_mesh
+        dx = ncols * pw / max(ncols - 1, 1)
+        dy = nrows * ph / max(nrows - 1, 1)
+        vex = float(self.params["vertical_exaggeration"])
+        width = self._trail_width_m(smoothed)
+        half_w = width / 2.0
+        half_h = width * 0.25  # thickness (= width/2) extruded equally up and down
+
+        if self.polygon_coords is not None:
+            valid_grid = self._create_polygon_mask() & np.isfinite(smoothed)
+        else:
+            valid_grid = np.isfinite(smoothed)
+        surface = np.where(np.isfinite(smoothed), smoothed, 0.0).astype(np.float64)
+        inv = ~self.transform
+
+        def surf_z(xm, ym):
+            c = xm / dx
+            r = (nrows - 1) - ym / dy
+            return map_coordinates(surface, [r, c], order=1, mode="nearest") * vex
+
+        all_pts: list[np.ndarray] = []
+        all_faces: list[np.ndarray] = []
+        n_off = 0
+        n_runs = 0
+        for seg in self.gpx_segments_lonlat:
+            lon, lat = seg[:, 0], seg[:, 1]
+            if self.crs is not None and not self.crs.is_geographic:
+                xs, ys = warp_transform("EPSG:4326", self.crs, lon.tolist(), lat.tolist())
+                xs, ys = np.asarray(xs), np.asarray(ys)
+            else:
+                xs, ys = lon, lat
+            cols, rows = inv * (xs, ys)
+            # Mesh vertex i sits at pixel i's center
+            cols = np.asarray(cols) - 0.5
+            rows = np.asarray(rows) - 0.5
+
+            # Densify so samples are <= 0.5 px apart (follow terrain between GPS fixes)
+            step = np.hypot(np.diff(cols), np.diff(rows))
+            n_sub = np.maximum(1, np.ceil(step / 0.5).astype(int))
+            c_parts, r_parts = [], []
+            for i, n in enumerate(n_sub):
+                t = np.arange(n) / n
+                c_parts.append(cols[i] + t * (cols[i + 1] - cols[i]))
+                r_parts.append(rows[i] + t * (rows[i + 1] - rows[i]))
+            c_parts.append(cols[-1:])
+            r_parts.append(rows[-1:])
+            c = np.concatenate(c_parts)
+            r = np.concatenate(r_parts)
+
+            ri = np.clip(np.round(r).astype(int), 0, nrows - 1)
+            ci = np.clip(np.round(c).astype(int), 0, ncols - 1)
+            inside = (c >= 0) & (c <= ncols - 1) & (r >= 0) & (r <= nrows - 1)
+            ok = inside & valid_grid[ri, ci]
+
+            idx = np.flatnonzero(ok)
+            if idx.size == 0:
+                continue
+            breaks = np.flatnonzero(np.diff(idx) > 1) + 1
+            for run in np.split(idx, breaks):
+                if run.size < 2:
+                    continue
+                xm = c[run] * dx
+                ym = (nrows - 1 - r[run]) * dy
+
+                # 1) Smooth the centerline in XY (GPS jitter + polyline corners),
+                #    with a kernel on the order of the ribbon width.
+                seg_len = np.hypot(np.diff(xm), np.diff(ym))
+                s = np.concatenate([[0.0], np.cumsum(seg_len)])
+                total = s[-1]
+                if total <= 0:
+                    continue
+                mean_step = total / max(len(xm) - 1, 1)
+                xy_sig = max(1.0, half_w / max(mean_step, 1e-6))
+                xm = gaussian_filter1d(xm, xy_sig, mode="nearest")
+                ym = gaussian_filter1d(ym, xy_sig, mode="nearest")
+
+                # 2) Resample at uniform arc length so cross-sections are evenly spaced
+                seg_len = np.hypot(np.diff(xm), np.diff(ym))
+                s = np.concatenate([[0.0], np.cumsum(seg_len)])
+                ds = max(width / 6.0, 1e-3)
+                n = max(2, int(np.ceil(s[-1] / ds)) + 1)
+                su = np.linspace(0.0, s[-1], n)
+                xm = np.interp(su, s, xm)
+                ym = np.interp(su, s, ym)
+
+                # 3) Horizontal normal from the smooth, uniform centerline
+                tx = np.gradient(xm)
+                ty = np.gradient(ym)
+                tl = np.hypot(tx, ty)
+                tl[tl == 0] = 1.0
+                nx, ny = -ty / tl, tx / tl
+
+                # 4) Only the centerline follows the terrain; each cross-section is
+                #    level. Smooth z along the route to remove DEM pixel steps.
+                z_sig = max(1.0, width / ds)
+                zc = gaussian_filter1d(surf_z(xm, ym), z_sig, mode="nearest")
+                z_lo = zc - half_h
+                z_hi = zc + half_h
+
+                lx, ly = xm + nx * half_w, ym + ny * half_w
+                rx, ry = xm - nx * half_w, ym - ny * half_w
+                # Vertex order per sample: LB, RB, LT, RT (thickness centered on terrain)
+                pts = np.empty((n * 4, 3))
+                pts[0::4] = np.column_stack([lx, ly, z_lo])
+                pts[1::4] = np.column_stack([rx, ry, z_lo])
+                pts[2::4] = np.column_stack([lx, ly, z_hi])
+                pts[3::4] = np.column_stack([rx, ry, z_hi])
+
+                b = n_off + np.arange(n - 1) * 4
+                nb = b + 4
+                LB, RB, LT, RT = 0, 1, 2, 3
+                quads = [
+                    (b + LT, b + RT, nb + RT, nb + LT),  # top
+                    (b + LB, b + LT, nb + LT, nb + LB),  # left wall
+                    (b + RT, b + RB, nb + RB, nb + RT),  # right wall
+                    (b + RB, b + LB, nb + LB, nb + RB),  # bottom
+                ]
+                f = np.concatenate(
+                    [np.column_stack([np.full(n - 1, 4), *q]) for q in quads]
+                ).ravel()
+                # End caps
+                s0, s1 = n_off, n_off + (n - 1) * 4
+                caps = np.array(
+                    [4, s0 + LB, s0 + RB, s0 + RT, s0 + LT,
+                     4, s1 + LB, s1 + LT, s1 + RT, s1 + RB]
+                )
+                all_pts.append(pts)
+                all_faces.append(f)
+                all_faces.append(caps)
+                n_off += n * 4
+                n_runs += 1
+
+        if not all_pts:
+            print("  Warning: GPX trail does not overlap the mesh area.")
+            return None
+
+        poly = pv.PolyData(np.vstack(all_pts), faces=np.concatenate(all_faces))
+        print(f"  Trail ribbon: {n_runs} run(s), width {width:.1f} m, thickness {2*half_h:.1f} m")
+        return poly.compute_normals(auto_orient_normals=False, split_vertices=True, feature_angle=45)
+
+    def _build_scene(self):
+        """Build terrain mesh + optional trail, both rotated about the same pivot."""
+        smoothed = self._smoothed_elevation()
+        mesh = self._create_mesh(smoothed)
+        trail = self._create_trail(smoothed)
+        pivot = mesh.center
+        angle = self.params["z_rotation"]
+        mesh = mesh.rotate_z(angle, point=pivot, inplace=False)
+        if trail is not None:
+            trail = trail.rotate_z(angle, point=pivot, inplace=False)
+        return mesh, trail
+
+    @staticmethod
+    def _add_trail_actor(plotter, trail, color=TRAIL_COLOR, lit: bool = True):
+        if trail is None:
+            return None
+        if lit:
+            return plotter.add_mesh(
+                trail,
+                color=color,
+                smooth_shading=False,
+                specular=0.0,
+                diffuse=0.5,
+                ambient=0.5,
+            )
+        return plotter.add_mesh(trail, color=color, lighting=False)
+
     def _calculate_light_position(self) -> tuple:
         """Calculate light position from elevation, azimuth, and distance."""
         # Convert to radians
@@ -373,13 +697,14 @@ class InteractiveMeshViewer:
         # Remove old mesh actor
         if self.actor is not None:
             self.plotter.remove_actor(self.actor)
-        
-        # Create new mesh and apply Z rotation
-        self.mesh = self._create_mesh()
-        self.mesh = self.mesh.rotate_z(
-            self.params["z_rotation"], point=self.mesh.center, inplace=False
-        )
-        
+        if self.trail_actor is not None:
+            self.plotter.remove_actor(self.trail_actor)
+            self.trail_actor = None
+
+        # Create new mesh (+ trail) and apply Z rotation
+        self.mesh, trail = self._build_scene()
+        self.trail_actor = self._add_trail_actor(self.plotter, trail)
+
         # Add mesh with white color
         self.actor = self.plotter.add_mesh(
             self.mesh,
@@ -523,8 +848,8 @@ class InteractiveMeshViewer:
         self,
         camera_info: dict,
         window_size: list | tuple | None = None,
-        max_dimension: int = 8192,
-        max_mesh_dimension: int = 8000,
+        max_dimension: int = 16384,
+        max_mesh_dimension: int | None = None,
         export_stl: bool = False,
     ):
         """
@@ -539,7 +864,7 @@ class InteractiveMeshViewer:
                          If not provided, falls back to saved/default size.
             max_dimension: Maximum dimension (width or height) for output image
             max_mesh_dimension: Maximum dimension for the mesh used in rendering.
-                               Higher = better quality but more memory. Default: 4000
+                               None = use every DEM cell. Set lower to save memory.
         """
         print("\nRendering high-resolution image...")
         
@@ -548,17 +873,26 @@ class InteractiveMeshViewer:
         original_transform = self.transform
         
         # Reload DEM at higher resolution for rendering
-        print(f"Loading high-resolution DEM for rendering (max {max_mesh_dimension}px)...")
+        if max_mesh_dimension is not None:
+            print(f"Loading high-resolution DEM for rendering (max {max_mesh_dimension}px)...")
+        else:
+            print("Loading high-resolution DEM for rendering (full native resolution)...")
         with rasterio.open(self.dem_path) as src:
             full_dem = src.read(1).astype(np.float32)
             full_transform = src.transform
             full_nodata = src.nodata
         
         _dem_invalid_to_nan(full_dem, full_nodata)
-        
-        # Downsample if still too large, but at higher resolution than interactive
+
+        # Coarsen to honor min ground-resolution (m/px) before the pixel-count cap.
+        # This is what controls STL triangle count when --export-stl is used.
+        full_dem, full_transform = self._apply_min_pixel_size(
+            full_dem, full_transform, self.crs
+        )
+
+        # Downsample only when an explicit render mesh cap is set (interactive view stays capped).
         current_max = max(full_dem.shape)
-        if current_max > max_mesh_dimension:
+        if max_mesh_dimension is not None and current_max > max_mesh_dimension:
             from scipy.ndimage import zoom
             from affine import Affine
             
@@ -631,8 +965,7 @@ class InteractiveMeshViewer:
         resolution = (out_width, out_height)
         
         # Recreate mesh with current settings and apply Z rotation
-        mesh = self._create_mesh()
-        mesh = mesh.rotate_z(self.params["z_rotation"], point=mesh.center, inplace=False)
+        mesh, trail = self._build_scene()
         self.mesh = mesh  # so _calculate_light_position uses mesh center
         light_pos = self._calculate_light_position()
 
@@ -644,20 +977,29 @@ class InteractiveMeshViewer:
             stl_surface.save(str(stl_path))
             print(f"STL mesh exported to: {stl_path.absolute()}")
         
-        def create_plotter(background_color):
-            """Helper to create a configured plotter with given background."""
+        def create_plotter(background_color, trail_mask_pass: bool = False):
+            """Helper to create a configured plotter with given background.
+
+            trail_mask_pass: flat black terrain + flat pure-green trail, used to
+            find visible trail pixels (depth test handles occlusion).
+            """
             plotter = pv.Plotter(off_screen=True, lighting="none", window_size=resolution)
             plotter.set_background(background_color)
-            
-            plotter.add_mesh(
-                mesh,
-                color="white",
-                smooth_shading=True,
-                specular=0.0,
-                diffuse=1.0,
-                ambient=0.1,
-            )
-            
+
+            if trail_mask_pass:
+                plotter.add_mesh(mesh, color="black", lighting=False)
+                self._add_trail_actor(plotter, trail, color=(0, 255, 0), lit=False)
+            else:
+                plotter.add_mesh(
+                    mesh,
+                    color="white",
+                    smooth_shading=True,
+                    specular=0.0,
+                    diffuse=1.0,
+                    ambient=0.1,
+                )
+                self._add_trail_actor(plotter, trail)
+
             # Add point light with current settings
             light = pv.Light(
                 position=light_pos,
@@ -707,17 +1049,36 @@ class InteractiveMeshViewer:
         img_plotter = create_plotter("white")
         img = img_plotter.screenshot(return_img=True)
         img_plotter.close()
-        
+
+        # Trail mask pass: visible trail pixels render pure green
+        trail_mask = None
+        if trail is not None:
+            tm_plotter = create_plotter((255, 0, 255), trail_mask_pass=True)
+            tm_img = tm_plotter.screenshot(return_img=True)
+            tm_plotter.close()
+            trail_mask = (
+                (tm_img[..., 0] < 64) & (tm_img[..., 1] > 192) & (tm_img[..., 2] < 64)
+            )
+            print(f"  Trail pixels visible: {int(trail_mask.sum())}")
+            mesh_mask = mesh_mask & ~trail_mask  # keep orange out of the gray range stats
+        lit_img = img
+
         # Post-process to constrain mesh pixel values to [pixel_min, pixel_max]
         # while keeping background white (255)
         img = self._remap_pixel_values(img, mesh_mask)
-        
+
+        if trail_mask is not None:
+            # _remap_pixel_values whitened the trail (not in mesh_mask); restore its color
+            img[trail_mask, :3] = lit_img[trail_mask, :3]
+            mesh_mask = mesh_mask | trail_mask
+
         # Center the mesh in the frame with equal borders on all sides
         img = self._center_mesh_in_frame(img, mesh_mask)
-        
+
         # Generate timestamp for filename
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_path = self.location_dir / f"mesh_render_{timestamp}.png"
+        prefix = "gpx_" if self.gpx_segments_lonlat else ""
+        output_path = self.location_dir / f"{prefix}mesh_render_{timestamp}.png"
         
         # Save the processed image
         Image.fromarray(img).save(str(output_path))
@@ -873,12 +1234,10 @@ class InteractiveMeshViewer:
             self.plotter = pv.Plotter(lighting="none", off_screen=off_screen)
         self.plotter.set_background("white")
         
-        # Create initial mesh and apply Z rotation
-        self.mesh = self._create_mesh()
-        self.mesh = self.mesh.rotate_z(
-            self.params["z_rotation"], point=self.mesh.center, inplace=False
-        )
-        
+        # Create initial mesh (+ trail) and apply Z rotation
+        self.mesh, trail = self._build_scene()
+        self.trail_actor = self._add_trail_actor(self.plotter, trail)
+
         # Add mesh
         self.actor = self.plotter.add_mesh(
             self.mesh,
@@ -1011,7 +1370,27 @@ class InteractiveMeshViewer:
         print("  - Press 'q' to close viewer and run queued render")
         print("  - Press 'q' to quit\n")
 
-        self.plotter.show()
+        # Always capture view state right before the window closes so a save
+        # still works if the 'p' keypress was missed (e.g. cursor over a slider).
+        closing_state = {}
+
+        def _before_close(plotter):
+            try:
+                closing_state["view"] = self._capture_current_view_state()
+            except Exception as exc:  # pragma: no cover - defensive
+                print(f"Warning: could not capture view state on close: {exc}")
+
+        self.plotter.show(before_close_callback=_before_close)
+
+        if not self.save_requested and "view" in closing_state:
+            try:
+                answer = input("No save queued ('p' not registered). Save + render now? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() in ("y", "yes"):
+                self.save_requested = True
+                self._pending_camera_info, self._pending_window_size = closing_state["view"]
+
         if self.save_requested:
             self._save_settings(
                 camera_info=self._pending_camera_info,
@@ -1095,7 +1474,7 @@ Example:
     parser.add_argument(
         "method",
         nargs="?",
-        default="radius",
+        default="polygon",
         help="Method of defining the area: polygon, radius"
     )
     parser.add_argument(
@@ -1137,20 +1516,67 @@ Example:
     parser.add_argument(
         "--render-max-dimension",
         type=int,
-        default=8192,
-        help="Max pixels on the longest side of the rendered PNG.",
+        default=16384,
+        help="Max pixels on the longest side of the off-screen rendered PNG.",
     )
     parser.add_argument(
         "--render-max-mesh-dimension",
         type=int,
-        default=8000,
-        help="Max DEM pixels on the longest side used for the render mesh.",
+        default=0,
+        help=(
+            "Max DEM pixels on the longest side used for the render mesh "
+            "(0 = no cap, use full native DEM resolution)."
+        ),
+    )
+    parser.add_argument(
+        "--min-pixel-size-m",
+        type=float,
+        default=None,
+        metavar="METERS",
+        help=(
+            "Coarsen DEM so each cell is at least this many meters wide before "
+            "building the mesh. Applied to both the interactive view and the "
+            "STL/render mesh. Use this to keep --export-stl outputs small "
+            "(e.g. --min-pixel-size-m 10 for a 1 m source DEM gives ~100x fewer "
+            "triangles). Works for projected and geographic CRS."
+        ),
+    )
+    parser.add_argument(
+        "--polygon",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "GeoJSON polygon to clip the mesh (absolute path or filename in the "
+            "location folder). Default: polygon.json. The DEM is reused as-is."
+        ),
+    )
+    parser.add_argument(
+        "--gpx",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "GPX track to drape on the mesh in burnt orange (absolute path or "
+            "filename in the location folder). Renders are saved as gpx_mesh_render_*.png."
+        ),
+    )
+    parser.add_argument(
+        "--gpx-width-m",
+        type=float,
+        default=None,
+        metavar="METERS",
+        help="Trail ribbon width in meters (default: 0.5%% of the mesh's larger extent); thickness is half the width, centered on the terrain.",
     )
     args = parser.parse_args()
-    
+
     # Set up paths
     location_dir = BASE_DIR / args.location_name
-    polygon_file = location_dir / "polygon.json"
+    if args.polygon:
+        raw_poly = Path(args.polygon).expanduser()
+        polygon_file = raw_poly if raw_poly.is_absolute() else location_dir / raw_poly
+    else:
+        polygon_file = location_dir / "polygon.json"
     if args.dem_path:
         dem_file = Path(args.dem_path).expanduser().resolve()
     elif args.dem_file:
@@ -1170,7 +1596,7 @@ Example:
     
     # Check if polygon.json exists
     if not polygon_file.exists():
-        print(f"Error: polygon.json not found at: {polygon_file}")
+        print(f"Error: polygon file not found at: {polygon_file}")
         print(f"\nPlease create polygon.json with your GeoJSON polygon data.")
         print(f"You can use https://geojson.io/ to create a polygon and copy the JSON.")
         return 1
@@ -1195,14 +1621,14 @@ Example:
             )
             return 1
         print(f"\nDEM not found. Extracting DEM data with mosaic approach...")
-        # Use mosaic extraction to get highest available resolution (1m > 3m > 10m)
-        # max_dimension=4000 ensures the final DEM is manageable for interactive viewing
+        # Use mosaic extraction to get highest available resolution (1m > 3m > 10m).
+        # Interactive viewing downsampled separately; keep native resolution in the GeoTIFF.
         result, _ = extract_dem_mosaic_from_geojson(
             geojson_data,
             str(default_dem),
             polygon_coords,
             resolutions=[1, 3, 10],  # Prioritize highest resolution
-            max_dimension=4000,  # Limit to 4000px on longest side for interactive use
+            max_dimension=None,
         )
         if result is None:
             print("Error: Failed to extract DEM data.")
@@ -1211,6 +1637,14 @@ Example:
     else:
         print(f"Using existing DEM: {dem_file}")
     
+    gpx_file = None
+    if args.gpx:
+        raw = Path(args.gpx).expanduser()
+        gpx_file = raw if raw.is_absolute() else location_dir / raw
+        if not gpx_file.exists():
+            print(f"Error: GPX not found: {gpx_file}", file=sys.stderr)
+            return 1
+
     # Launch viewer
     viewer = InteractiveMeshViewer(
         location_dir,
@@ -1218,7 +1652,12 @@ Example:
         dem_path=dem_file,
         vertical_bias_percent=args.vertical_bias_percent,
         render_max_dimension=args.render_max_dimension,
-        render_max_mesh_dimension=args.render_max_mesh_dimension,
+        render_max_mesh_dimension=(
+            args.render_max_mesh_dimension if args.render_max_mesh_dimension > 0 else None
+        ),
+        min_pixel_size_m=args.min_pixel_size_m,
+        gpx_path=gpx_file,
+        gpx_width_m=args.gpx_width_m,
     )
     viewer.run(auto_accept=args.auto_accept, export_stl=args.export_stl)
     return 0

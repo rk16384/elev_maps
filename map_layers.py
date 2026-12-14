@@ -216,7 +216,8 @@ class ElevationLayer(BaseLayer):
 
                 # Read the image data into a rioxarray
                 with rioxarray.open_rasterio(io.BytesIO(response.content)) as rds:
-                    dem_data_attempt = rds.squeeze(drop=True)
+                    # .load() reads pixels now; the in-memory source closes when the block exits.
+                    dem_data_attempt = rds.squeeze(drop=True).load()
                 
                 # Validate the data
                 if dem_data_attempt.ndim < 2 or min(dem_data_attempt.shape) < 2:
@@ -328,9 +329,13 @@ class ElevationLayer(BaseLayer):
             print(f"Warning: Could not load reference land geometry: {e}")
             return None
 
-    def get_mosaic_dem(self, polygon_geom, use_cache=True, vertical_exaggeration=1.0, state_polygon: Optional[Polygon] = None):
-        land_area = bbox_to_land_area(polygon_geom)
-        valid_resolutions = land_area_to_resolution(land_area)
+    def get_mosaic_dem(self, polygon_geom, use_cache=True, vertical_exaggeration=1.0, state_polygon: Optional[Polygon] = None,
+                       resolution_m: Optional[float] = None):
+        if resolution_m:
+            valid_resolutions = [resolution_m]
+        else:
+            land_area = bbox_to_land_area(polygon_geom)
+            valid_resolutions = land_area_to_resolution(land_area)
         minx, miny, maxx, maxy = polygon_geom.bounds
 
         unavailable_tiles_log = os.path.join(self.cache_dir, "unavailable_tiles.txt")
@@ -489,84 +494,44 @@ class ElevationLayer(BaseLayer):
         else:
             target_res = None # No resampling needed if all tiles are the same resolution
 
-        # MERGE LOGIC - Progressive merge for large numbers of tiles
-        print(f"Stitching {len(processed_tiles)} tiles together using progressive merge...")
-        
-        def merge_tiles_batch(tiles_batch, target_res=None):
-            """Merge a batch of tiles together"""
-            if len(tiles_batch) == 1:
-                return tiles_batch[0]
-            
-            temp_files = []
+        # MERGE: one pass over tiles staged on disk, cropped to the bbox as it is built.
+        # (The old in-memory 4-at-a-time merge needed ~24 GB at the last round
+        # for a 1 m, 35k x 14k mosaic and was killed or wrote an empty file.)
+        print(f"Stitching {len(processed_tiles)} tiles together...")
+        first_tile = processed_tiles[0]
+        with tempfile.TemporaryDirectory(dir=self.cache_dir) as tmp_dir:
+            tile_paths = []
+            for i, dem in enumerate(processed_tiles):
+                path = os.path.join(tmp_dir, f"tile_{i}.tif")
+                dem.rio.to_raster(path)
+                tile_paths.append(path)
+            srcs = [rasterio.open(path) for path in tile_paths]
             try:
-                # Create temporary files for this batch
-                for i, dem in enumerate(tiles_batch):
-                    with tempfile.NamedTemporaryFile(suffix='.tif', delete=False) as temp_f:
-                        dem.rio.to_raster(temp_f.name)
-                        temp_files.append(temp_f.name)
-                
-                # Open and merge the batch
-                srcs = [rasterio.open(f) for f in temp_files]
-                if target_res:
-                    mosaic_arr, out_trans = rio_merge(srcs, method='first', res=target_res)
-                else:
-                    mosaic_arr, out_trans = rio_merge(srcs, method='first')
-                
-                # Close sources
+                mosaic_arr, out_trans = rio_merge(
+                    srcs, bounds=(minx, miny, maxx, maxy), res=target_res,
+                    nodata=-9999.0, method='first',
+                )
+            finally:
                 for src in srcs:
                     src.close()
-                
-                # Convert back to xarray DataArray
-                first_tile = tiles_batch[0]
-                merged_da = xarray.DataArray(
-                    mosaic_arr[0],
-                    dims=("y", "x"),
-                    coords={
-                        "y": (("y",), out_trans.f + np.arange(mosaic_arr.shape[1]) * out_trans.e),
-                        "x": (("x",), out_trans.c + np.arange(mosaic_arr.shape[2]) * out_trans.a),
-                    },
-                    attrs=first_tile.attrs
-                ).rio.write_crs(first_tile.rio.crs).rio.write_transform(out_trans)
-                
-                return merged_da
-                
-            finally:
-                # Clean up temporary files
-                for f in temp_files:
-                    try:
-                        os.remove(f)
-                    except Exception as e:
-                        print(f"Warning: Could not remove temporary file {f}: {e}")
-        
-        # Progressive merge strategy
-        batch_size = 4  # Merge 10 tiles at a time
-        current_tiles = processed_tiles.copy()
-        batch_num = 1
-        
-        while len(current_tiles) > 1:
-            print(f"Batch {batch_num}: Merging {len(current_tiles)} tiles in batches of {batch_size}...")
-            
-            # Split into batches
-            batches = [current_tiles[i:i + batch_size] for i in range(0, len(current_tiles), batch_size)]
-            merged_batches = []
-            
-            for i, batch in enumerate(batches):
-                print(f"  Processing batch {i+1}/{len(batches)} ({len(batch)} tiles)...")
-                merged_batch = merge_tiles_batch(batch, target_res)
-                merged_batches.append(merged_batch)
-            
-            current_tiles = merged_batches
-            batch_num += 1
-        
-        # Final result should be a single merged tile
-        if len(current_tiles) == 1:
-            mosaic_da = current_tiles[0]
-            print("Progressive merge completed successfully!")
-        else:
-            raise ValueError("Progressive merge failed - no tiles remaining")
-        
-        # Clip to the original bounding box and apply vertical exaggeration
-        mosaic_da = mosaic_da.rio.clip_box(minx, miny, maxx, maxy)
+        processed_tiles = None
+
+        valid = float(np.mean(mosaic_arr[0] != -9999.0))
+        print(f"Mosaic {mosaic_arr.shape[2]}x{mosaic_arr.shape[1]} px, {valid:.1%} valid")
+        if valid < 0.5:
+            raise ValueError(f"Mosaic is mostly empty ({valid:.1%} valid); not caching it.")
+
+        mosaic_da = xarray.DataArray(
+            mosaic_arr[0],
+            dims=("y", "x"),
+            coords={
+                "y": (("y",), out_trans.f + (np.arange(mosaic_arr.shape[1]) + 0.5) * out_trans.e),
+                "x": (("x",), out_trans.c + (np.arange(mosaic_arr.shape[2]) + 0.5) * out_trans.a),
+            },
+            attrs=first_tile.attrs,
+        ).rio.write_crs(first_tile.rio.crs).rio.write_transform(out_trans).rio.write_nodata(-9999.0, encoded=False)
+        del mosaic_arr
+
         mosaic_da = mosaic_da * vertical_exaggeration
 
         print("Saving final mosaic to cache...")

@@ -1,0 +1,80 @@
+{
+  "dpi": 300,
+  "margin_in": 0.375,
+  "font_family": "Montserrat",
+  "title_color": [20, 20, 20],
+  "subtitle_color": [130, 130, 130],
+  "title_weight": 600,
+  "subtitle_weight": 500,
+  "logo_path": "/Users/ryankuhn/Desktop/final_map_prints/GradientBounds-transparent.png",
+  "logo_width_pct": 5.0,
+  "logo_margin_in": 0.375,
+  "title_dx": 0,
+  "title_dy": 0,
+  "subtitle_dx": 0,
+  "subtitle_dy": 0,
+  "logo_dx": 0,
+  "logo_dy": 0,
+  "mountain_scale_pct": 100,
+  "mountain_dx": 0,
+  "mountain_dy": 0,
+  "content_scale": 0.95,
+  "title_position": "bottom",
+  "sizes": {
+    "6x4": {
+      "width_in": 6,
+      "height_in": 4,
+      "title_pt": 14.0,
+      "subtitle_pt": 11.0,
+      "line_spacing_pt": 8,
+      "band_in": 0.7,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 8.5
+    },
+    "7x5": {
+      "width_in": 7,
+      "height_in": 5,
+      "title_pt": 20.0,
+      "subtitle_pt": 15.0,
+      "line_spacing_pt": 10,
+      "band_in": 0.85,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 8.5
+    },
+    "10x8": {
+      "width_in": 10,
+      "height_in": 8,
+      "title_pt": 32,
+      "subtitle_pt": 20,
+      "line_spacing_pt": 12,
+      "band_in": 1.15,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 7.5
+    },
+    "14x11": {
+      "width_in": 14,
+      "height_in": 11,
+      "title_pt": 44,
+      "subtitle_pt": 26,
+      "line_spacing_pt": 16,
+      "band_in": 1.6,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 5.0
+    },
+    "18x12": {
+      "width_in": 18,
+      "height_in": 12,
+      "title_pt": 50.0,
+      "subtitle_pt": 32.0,
+      "line_spacing_pt": 20,
+      "band_in": 2.0,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 4.0
+    }
+  }
+}

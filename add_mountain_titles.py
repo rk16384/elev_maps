@@ -428,8 +428,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--title",
-        required=True,
-        help="Main title text (line 1), e.g. 'Mt. Baker'",
+        help="Main title text (line 1), e.g. 'Mt. Baker'. "
+        "Defaults to title_settings.title in mesh_settings.json.",
     )
     parser.add_argument(
         "--elevation",
@@ -532,14 +532,15 @@ def main() -> int:
         return 1
 
     font_family = str(title_settings.get("font_family", "Montserrat"))
-    elevation_text = str(title_settings.get("elevation_text", "Elevation - 10,781 ft"))
-    subtitle = args.elevation if args.elevation is not None else elevation_text
-    if not subtitle:
+    title = args.title if args.title is not None else str(title_settings.get("title") or args.name)
+    if not title:
         print(
-            "Error: subtitle text is empty. "
-            "Provide --elevation or set title_settings.elevation_text."
+            "Error: title text is empty. "
+            "Provide --title or set title_settings.title in mesh_settings.json."
         )
         return 1
+    elevation_text = str(title_settings.get("elevation_text", "Elevation - 10,781 ft"))
+    subtitle = args.elevation if args.elevation is not None else elevation_text
 
     title_color = as_rgb(title_settings.get("title_color"), default=(50, 50, 50))
     subtitle_color = as_rgb(title_settings.get("subtitle_color"), default=(120, 120, 120))
@@ -655,6 +656,7 @@ def main() -> int:
 
     effective_title_settings: dict[str, Any] = {
         "font_family": font_family,
+        "title": title,
         "elevation_text": subtitle,
         "title_color": [title_color[0], title_color[1], title_color[2]],
         "subtitle_color": [subtitle_color[0], subtitle_color[1], subtitle_color[2]],

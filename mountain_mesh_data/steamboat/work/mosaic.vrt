@@ -1,0 +1,40 @@
+<VRTDataset rasterXSize="1000" rasterYSize="4000">
+  <SRS dataAxisToSRSAxisMapping="1,2,3">COMPD_CS["NAD83(2011) / UTM zone 13N + NAVD88 height - Geoid18 (m)",PROJCS["NAD83(2011) / UTM zone 13N",GEOGCS["NAD83(2011)",DATUM["NAD83_National_Spatial_Reference_System_2011",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","1116"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","6318"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-105],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","6342"]],VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005,AUTHORITY["EPSG","5103"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Gravity-related height",UP],AUTHORITY["EPSG","5703"]]]</SRS>
+  <GeoTransform>  3.4600000000000000e+05,  1.0000000000000000e+00,  0.0000000000000000e+00,  4.4800000000000000e+06,  0.0000000000000000e+00, -1.0000000000000000e+00</GeoTransform>
+  <VRTRasterBand dataType="Float32" band="1">
+    <NoDataValue>-9999</NoDataValue>
+    <ColorInterp>Gray</ColorInterp>
+    <ComplexSource resampling="bilinear">
+      <SourceFilename relativeToVRT="0">/Users/ryankuhn/Documents/python_projects/elev_maps/mountain_mesh_data/steamboat/dem_tiles/USGS_LPC_CO_CONMGaps_D24_13TCE4676_dem.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SourceProperties RasterXSize="1000" RasterYSize="1000" DataType="Float32" BlockXSize="1000" BlockYSize="2" />
+      <SrcRect xOff="0" yOff="0" xSize="1000" ySize="1000" />
+      <DstRect xOff="0" yOff="3000" xSize="1000" ySize="1000" />
+      <NODATA>-9999</NODATA>
+    </ComplexSource>
+    <ComplexSource resampling="bilinear">
+      <SourceFilename relativeToVRT="0">/Users/ryankuhn/Documents/python_projects/elev_maps/mountain_mesh_data/steamboat/dem_tiles/USGS_LPC_CO_CONMGaps_D24_13TCE4677_dem.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SourceProperties RasterXSize="1000" RasterYSize="1000" DataType="Float32" BlockXSize="1000" BlockYSize="2" />
+      <SrcRect xOff="0" yOff="0" xSize="1000" ySize="1000" />
+      <DstRect xOff="0" yOff="2000" xSize="1000" ySize="1000" />
+      <NODATA>-9999</NODATA>
+    </ComplexSource>
+    <ComplexSource resampling="bilinear">
+      <SourceFilename relativeToVRT="0">/Users/ryankuhn/Documents/python_projects/elev_maps/mountain_mesh_data/steamboat/dem_tiles/USGS_LPC_CO_CONMGaps_D24_13TCE4678_dem.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SourceProperties RasterXSize="1000" RasterYSize="1000" DataType="Float32" BlockXSize="1000" BlockYSize="2" />
+      <SrcRect xOff="0" yOff="0" xSize="1000" ySize="1000" />
+      <DstRect xOff="0" yOff="1000" xSize="1000" ySize="1000" />
+      <NODATA>-9999</NODATA>
+    </ComplexSource>
+    <ComplexSource resampling="bilinear">
+      <SourceFilename relativeToVRT="0">/Users/ryankuhn/Documents/python_projects/elev_maps/mountain_mesh_data/steamboat/dem_tiles/USGS_LPC_CO_CONMGaps_D24_13TCE4679_dem.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SourceProperties RasterXSize="1000" RasterYSize="1000" DataType="Float32" BlockXSize="1000" BlockYSize="2" />
+      <SrcRect xOff="0" yOff="0" xSize="1000" ySize="1000" />
+      <DstRect xOff="0" yOff="0" xSize="1000" ySize="1000" />
+      <NODATA>-9999</NODATA>
+    </ComplexSource>
+  </VRTRasterBand>
+</VRTDataset>
