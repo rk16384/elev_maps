@@ -42,6 +42,7 @@ PY="$(conda run -n "${ENV_NAME}" which python)"
   opencv-python \
   laspy \
   scikit-image \
-  mitsuba
+  mitsuba \
+  PySide6
 
 "${PY}" -c "import xdem, rasterio, rvt, pyvista, cv2, laspy, skimage, richdem; print('${ENV_NAME} ready')"

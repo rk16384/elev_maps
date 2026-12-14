@@ -12,6 +12,8 @@ import os
 import geopandas as gpd
 from typing import Optional, Tuple
 from map_data import MapData
+from route_overlay import RouteGeometry, load_gpx_track, render_route_layer
+from config_io import CONFIG_PATH, dumps_config
 import xarray
 from affine import Affine
 from rvt import vis as rvt_vis
@@ -55,174 +57,6 @@ def create_debug_grid_image(hillshade_img, tiles, dem_crs, dem_transform):
         draw.text((min(px_minx, px_maxx) + 10, min(px_miny, px_maxy) + 10), str(i + 1), fill='red', font=font)
 
     return grid_img
-
-
-def load_gpx_track(gpx_path: str) -> list:
-    """Parse a GPX file into an ordered list of ``(lon, lat)`` WGS84 tuples.
-
-    Reads track points (``<trkpt>``) in document order across all tracks and
-    segments; falls back to route points (``<rtept>``) then waypoints
-    (``<wpt>``) if no track is present. Namespace-agnostic so it works with GPX
-    from any exporter (Garmin, Strava, etc.).
-    """
-    import xml.etree.ElementTree as ET
-
-    root = ET.parse(gpx_path).getroot()
-
-    def _tag(el):
-        return el.tag.rsplit('}', 1)[-1]
-
-    for kind in ("trkpt", "rtept", "wpt"):
-        pts = [
-            (float(el.get("lon")), float(el.get("lat")))
-            for el in root.iter()
-            if _tag(el) == kind and el.get("lat") is not None and el.get("lon") is not None
-        ]
-        if pts:
-            return pts
-    return []
-
-
-def draw_route_on_hillshade(hillshade_img, route_lonlat, dem_data,
-                            color=(220, 30, 30), width=None, opacity=255,
-                            outline_color=(255, 255, 255), outline_width=None,
-                            mile_markers=None):
-    """Draw a georeferenced route polyline onto a hillshade image.
-
-    ``route_lonlat`` is a list of WGS84 ``(lon, lat)`` points. They are
-    reprojected to the DEM's CRS and then mapped to pixels using a direct
-    linear interpolation from the DEM's spatial bounds to the hillshade's pixel
-    dimensions. This approach is more robust than relying on the DEM's affine
-    transform, which can drift slightly from the hillshade after downsampling
-    or caching.
-
-    An optional lighter outline is drawn underneath the colored line so the route
-    stays legible over both bright and shadowed terrain. Returns an RGBA image.
-    """
-    from pyproj import Transformer
-
-    if not route_lonlat or len(route_lonlat) < 2:
-        return hillshade_img
-
-    base = hillshade_img.convert("RGBA")
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    # Get the spatial bounds and image dimensions
-    left, bottom, right, top = dem_data.rio.bounds()
-    img_w, img_h = base.size  # PIL size is (width, height)
-
-    # Transform from WGS84 to DEM CRS, then linearly interpolate to pixels
-    # This avoids relying on the DEM's affine transform which may not match
-    # the hillshade dimensions exactly after downsampling/caching.
-    transformer = Transformer.from_crs("EPSG:4326", dem_data.rio.crs.to_wkt(), always_xy=True)
-
-    pixels = []
-    for lon, lat in route_lonlat:
-        mx, my = transformer.transform(lon, lat)
-        # Linear interpolation: world coords -> pixel coords
-        # X: left->0, right->img_w
-        # Y: top->0, bottom->img_h (image origin is top-left)
-        px = (mx - left) / (right - left) * img_w
-        py = (top - my) / (top - bottom) * img_h
-        pixels.append((px, py))
-
-    if width is None:
-        # Scale line weight to the image so it survives the print downscale.
-        width = max(3, round(max(base.size) / 900))
-    if outline_width is None:
-        outline_width = width + max(2, round(width * 0.6))
-
-    def _stroke(w, rgba):
-        draw.line(pixels, fill=rgba, width=w, joint="curve")
-        r = w / 2.0
-        for x, y in (pixels[0], pixels[-1]):
-            draw.ellipse([x - r, y - r, x + r, y + r], fill=rgba)
-
-    if outline_color is not None and outline_width > width:
-        oc = (int(outline_color[0]), int(outline_color[1]), int(outline_color[2]), int(opacity))
-        _stroke(outline_width, oc)
-    line_rgba = (int(color[0]), int(color[1]), int(color[2]), int(opacity))
-    _stroke(width, line_rgba)
-
-    if mile_markers:
-        _draw_mile_markers(draw, route_lonlat, pixels, mile_markers, color, width)
-
-    return Image.alpha_composite(base, overlay)
-
-
-def _draw_mile_markers(draw, route_lonlat, pixels, cfg, line_color, line_width):
-    """Draw numbered circles at each mile along the route.
-
-    ``cfg`` may be ``True`` or a dict with optional keys:
-      total_miles  - scale GPS distance so the route measures exactly this
-                     (e.g. 26.2 for a marathon); omit to use raw GPS distance
-      radius_px    - circle radius (default scales with line width)
-      skip         - list of mile numbers to omit (default: the last whole
-                     mile if it falls within 0.5 mi of the finish)
-      fill / text_color / outline_color - RGB lists
-      miles        - explicit list of distances to mark instead of every mile
-      start_color  - RGB list; if set, draws a plain dot of this color at the start
-    The finish gets a marker labelled with the total distance (e.g. "26.2").
-    """
-    from pyproj import Geod
-
-    cfg = cfg if isinstance(cfg, dict) else {}
-    geod = Geod(ellps="WGS84")
-    cum = [0.0]
-    for (lo1, la1), (lo2, la2) in zip(route_lonlat[:-1], route_lonlat[1:]):
-        cum.append(cum[-1] + geod.inv(lo1, la1, lo2, la2)[2] / 1609.344)
-    raw_total = cum[-1]
-    total = float(cfg.get("total_miles", raw_total))
-    scale = total / raw_total if raw_total > 0 else 1.0
-    cum = [c * scale for c in cum]
-    print(f"Route GPS length {raw_total:.2f} mi; mile markers scaled to {total:.2f} mi")
-
-    skip = set(cfg.get("skip", [m for m in [int(total)] if total - int(total) < 0.5 and int(total) > 0]))
-    radius = cfg.get("radius_px") or max(14, round(line_width * 2.2))
-    fill = tuple(cfg.get("fill", line_color))
-    text_color = tuple(cfg.get("text_color", [255, 255, 255]))
-    ring = tuple(cfg.get("outline_color", [255, 255, 255]))
-    ring_w = max(2, round(radius * 0.14))
-
-    def _font(size):
-        for path in ("/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-                     "/System/Library/Fonts/Supplemental/Arial.ttf"):
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
-        return ImageFont.load_default()
-
-    def _point_at(d):
-        i = int(np.searchsorted(cum, d))
-        i = min(max(i, 1), len(cum) - 1)
-        seg = cum[i] - cum[i - 1]
-        t = (d - cum[i - 1]) / seg if seg > 0 else 0.0
-        (x1, y1), (x2, y2) = pixels[i - 1], pixels[i]
-        return x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
-
-    start_r = radius * 0.8  # start dot and finish marker share this size
-    start = cfg.get("start_color")
-    if start:
-        x, y = pixels[0]
-        r = start_r
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=tuple(start) + (255,),
-                     outline=ring + (255,), width=ring_w)
-
-    if "miles" in cfg:  # explicit list, e.g. [13.1] for a half-marathon marker
-        markers = [(float(m), f"{float(m):g}") for m in cfg["miles"] if 0 < float(m) < total]
-    else:
-        markers = [(m, str(m)) for m in range(1, int(total) + 1) if m not in skip and m < total]
-    markers.append((total, f"{total:g}"))
-
-    for d, label in markers:
-        x, y = _point_at(d)
-        r = start_r if d == total else radius * (1.25 if "." in label else 1.0)
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=fill + (255,),
-                     outline=ring + (255,), width=ring_w)
-        size = int(r * (1.1 if len(label) == 1 else 0.95 if len(label) == 2 else 0.72))
-        draw.text((x, y), label, font=_font(size), fill=text_color + (255,), anchor="mm")
 
 
 def rvt_combo_save(hillshade_data, filename):
@@ -1742,22 +1576,14 @@ def generate_map(create_debug_grid=False,
         if not os.path.isabs(gpx_path):
             gpx_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), gpx_path)
         if os.path.exists(gpx_path):
-            route_pts = load_gpx_track(gpx_path)
-            print(f"Drawing route ({len(route_pts)} points) from {gpx_path}...")
+            route_config = {**route_config, 'gpx_path': gpx_path}
+            map_data.route_geom = RouteGeometry.from_gpx(
+                gpx_path, map_data.dem_data.rio.bounds(), map_data.dem_data.rio.crs.to_wkt())
+            map_data.route_config = route_config
+            print(f"Drawing route ({len(map_data.route_geom.uv)} points) from {gpx_path}...")
             # Route goes on its own layer so tone adjustments never touch it.
-            map_data.route_overlay = draw_route_on_hillshade(
-                Image.new("RGBA", map_data.hillshade.size, (0, 0, 0, 0)),
-                route_pts,
-                map_data.dem_data,
-                color=tuple(route_config.get('color', [220, 30, 30])),
-                width=route_config.get('line_width_px'),
-                opacity=route_config.get('opacity', 255),
-                outline_color=(tuple(route_config['outline_color'])
-                               if route_config.get('outline_color') is not None
-                               else None),
-                outline_width=route_config.get('outline_width_px'),
-                mile_markers=route_config.get('mile_markers'),
-            )
+            map_data.route_overlay = render_route_layer(
+                map_data.hillshade.size, map_data.route_geom, route_config)
             save_to_image(Image.alpha_composite(map_data.hillshade.convert("RGBA"), map_data.route_overlay),
                           'hillshade_route_debug', map_data)
         else:
@@ -1814,9 +1640,11 @@ def write_print_artifacts(map_data: MapData) -> None:
     base_path = os.path.join(cache_dir, f"{location}_print_hillshade_base.png")
     route_path = os.path.join(cache_dir, f"{location}_print_route.png")
     hillshade_rgba.save(base_path)
-    route = getattr(map_data, "route_overlay", None)
-    if route is not None:
-        route.resize(hillshade_rgba.size, Image.Resampling.LANCZOS).save(route_path)
+    route_geom = getattr(map_data, "route_geom", None)
+    if route_geom is not None:
+        # Redrawn at print size (not resized) so it matches route_adjust.py exactly.
+        scale = hillshade_rgba.width / map_data.hillshade.width
+        render_route_layer(hillshade_rgba.size, route_geom, map_data.route_config, scale).save(route_path)
     elif os.path.exists(route_path):
         os.remove(route_path)
     hillshade_path = compose_print_hillshade(Path(cache_dir), location)
@@ -1842,6 +1670,8 @@ def write_print_artifacts(map_data: MapData) -> None:
     if map_data.dem_data is not None and map_data.dem_data.rio.crs is not None:
         meta["dem_bounds"] = list(map_data.dem_data.rio.bounds())
         meta["dem_crs"] = map_data.dem_data.rio.crs.to_string()
+        # Size the route's pixel settings refer to (route_adjust.py scales from it).
+        meta["route_canvas_size"] = list(map_data.hillshade.size)
 
     meta_path = os.path.join(cache_dir, f"{location}_print_meta.json")
     with open(meta_path, "w") as f:
@@ -1949,7 +1779,6 @@ def downsample_dem(
 
     return dem_downsampled
 
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'location_configs.json')
 DEFAULT_ROUTE_TEMPLATE = "St. George Marathon"
 
 
@@ -1984,13 +1813,7 @@ def _bbox_from_track(track_lonlat: list, pad_frac: float) -> list:
 
 def _append_config_entry(name: str, entry: dict) -> None:
     """Append ``entry`` under ``name`` to location_configs.json without reformatting the existing entries."""
-    import re
-
-    body = json.dumps(entry, indent=4)
-    # Keep short numeric arrays such as [lat, lon] and RGB colors on one line, like the hand-written entries.
-    body = re.sub(r'\[\s+(-?[\d.]+(?:,\s+-?[\d.]+)*)\s+\]',
-                  lambda m: '[' + re.sub(r',\s+', ', ', m.group(1)) + ']', body)
-    body = body.replace('\n', '\n    ')
+    body = dumps_config(entry).replace('\n', '\n    ')
 
     with open(CONFIG_PATH) as f:
         text = f.read()

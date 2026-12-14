@@ -262,6 +262,7 @@ maps_main.py                 →  <Location>_print_hillshade.png  (opens tone sl
                                 <Location>_print_shadow.png
         ↓  (optional)
 hillshade_adjust.py          →  re-tone later without rerunning maps_main
+route_adjust.py              →  restyle / redraw the GPX route (race posters)
         ↓
 maps_print_layout.py         →  maps/<Location>/outputs/print_<Location>_<size>.png
 ```
@@ -297,7 +298,7 @@ python maps_main.py Utah_hillshade
 
 ### 2. Hillshade tone (brightness / contrast)
 
-At the end of `maps_main.py`, a window opens with **Brightness / exposure** and **Contrast** sliders. **`s`** or Enter saves, **`r`** resets, **`q`** closes. Pass `--no-adjust` to skip the window; saved settings still apply.
+At the end of `maps_main.py`, a window opens with **Brightness / exposure** and **Contrast** sliders. **`o`** (or the *Show original* checkbox) flips between the untouched terrain and your adjusted version, **`s`** or Enter saves, **`r`** resets, **`q`** closes. The window is resizable and the preview refits to it. Pass `--no-adjust` to skip the window; saved settings still apply.
 
 To adjust again without regenerating the map:
 
@@ -363,6 +364,7 @@ Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as State
    ```bash
    python maps_main.py BigCottonwoodMarathon            # Blender render + route, then tone sliders
    python hillshade_adjust.py BigCottonwoodMarathon     # optional: re-tone later, route stays on top
+   python route_adjust.py BigCottonwoodMarathon         # optional: restyle the route / markers
    python maps_print_layout.py BigCottonwoodMarathon \
      --title "Big Cottonwood Marathon" --subtitle "2026"
    python place_mountain.py BigCottonwoodMarathon 5x4   # mockups/5x4_realistic/ from outputs/print_*_10x8.png
@@ -372,7 +374,9 @@ Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as State
 
 **Changing the box.** Edit `coordinates` in the config, not just `polygon.json`. Cache files have the box's corners in their names, so a new box gets a fresh download and render automatically, with no cache to delete. To redo the same box, delete its `<Location>_dem_*`, `_hillshade_*.pkl` and `_shadow_*.pkl` files. The elevation tiles in `elevation_dem/tiles/` can stay.
 
-**Mile markers.** The green start dot and the finish circle (e.g. "26.2") are the same size: 0.8 × `radius_px`. Other mile markers use `radius_px`.
+**Route style (`route_adjust.py`).** Redraws the route in about a second, without rerunning `maps_main.py`. It opens a Qt window (PySide6, so the preview is Retina-sharp) with a live preview with controls for line width, outline, opacity, mile circles (on/off, spacing, radius, numbers), total miles, the start dot, and the finish marker's text and size. **Save** (Cmd+S) writes `<Location>_print_route.png`, rebuilds `<Location>_print_hillshade.png` (keeping the `hillshade_adjust.py` tone) and saves the settings into `route_config` in `location_configs.json`. It reads the GPX each time, so it also picks up a replaced or edited GPX. `--auto-accept` redraws from the config with no window, for when you edit the JSON by hand. Then rerun `maps_print_layout.py`. All the `route_config` / `mile_markers` keys are listed at the top of `route_overlay.py`. Sizes are in map pixels; the print scale is shown in the window.
+
+**Mile markers.** By default the green start dot and the finish circle (e.g. "26.2") are both 0.8 × `radius_px` (override with `start_radius_px` / `finish_radius_px`). Other mile markers use `radius_px`.
 
 **Memory.** A marathon-sized box downloads at 1 m resolution, about 35,000 × 14,000 px. Stitching the tiles peaks around 18 GB of memory on a 16 GB Mac, so it's slow but finishes. If it's too slow, set `"dem_resolution_m": 3` in the location's `common` section. That uses about 9× less memory, at lower detail.
 

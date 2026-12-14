@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional, Tuple, List, Union
+from typing import Any, Optional, Tuple, List, Union
 
 from PIL import Image
 import numpy as np
@@ -84,6 +84,8 @@ class MapData:
     shadow_offsets: Optional[Tuple[int, int]] = field(init=False, default=None)
     map_image: Optional[Image.Image] = field(init=False, default=None)
     route_overlay: Optional[Image.Image] = field(init=False, default=None)  # GPX route on a transparent layer
+    route_geom: Optional[Any] = field(init=False, default=None)  # route_overlay.RouteGeometry
+    route_config: Optional[dict] = field(init=False, default=None)
 
     # Cache settings
     use_cache_dem: bool = True
