@@ -52,7 +52,8 @@
       "band_in": 1.15,
       "title_weight": 300,
       "subtitle_weight": 300,
-      "logo_width_pct": 7.5
+      "logo_width_pct": 7.5,
+      "logo_margin_in": 0.5
     },
     "14x11": {
       "width_in": 14,
@@ -63,7 +64,8 @@
       "band_in": 1.6,
       "title_weight": 300,
       "subtitle_weight": 300,
-      "logo_width_pct": 5.0
+      "logo_width_pct": 5.0,
+      "logo_margin_in": 0.5
     },
     "18x12": {
       "width_in": 18,
@@ -74,7 +76,44 @@
       "band_in": 2.0,
       "title_weight": 300,
       "subtitle_weight": 300,
-      "logo_width_pct": 4.0
+      "logo_width_pct": 4.0,
+      "logo_margin_in": 0.5
+    },
+    "24x18": {
+      "width_in": 24,
+      "height_in": 18,
+      "title_pt": 56,
+      "subtitle_pt": 36,
+      "line_spacing_pt": 22,
+      "band_in": 2.2,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 4.0,
+      "logo_margin_in": 0.5
+    },
+    "30x20": {
+      "width_in": 30,
+      "height_in": 20,
+      "title_pt": 64,
+      "subtitle_pt": 40,
+      "line_spacing_pt": 26,
+      "band_in": 2.5,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 3.5,
+      "logo_margin_in": 0.5
+    },
+    "32x24": {
+      "width_in": 32,
+      "height_in": 24,
+      "title_pt": 72,
+      "subtitle_pt": 46,
+      "line_spacing_pt": 28,
+      "band_in": 2.8,
+      "title_weight": 300,
+      "subtitle_weight": 300,
+      "logo_width_pct": 3.5,
+      "logo_margin_in": 0.5
     }
   }
 }

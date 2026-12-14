@@ -352,10 +352,12 @@ Useful keys: `common.do_hillshade`, `hillshade_config` (sun, exaggeration, `rend
 Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as States, plus a GPX route with mile markers.
 
 1. **Folder:** `/Volumes/sandisk1/gradientbounds/maps/<Location>/` with the race `.gpx`. `<Location>` must match the config key exactly, because cache and output paths are built from it.
-2. **Config:** copy the `"St. George Marathon"` entry in `location_configs.json` to a new key `<Location>`. Then change:
-   - `coordinates`: the bounding box as `[lat, lon]` pairs. Note this is **lat first**, the reverse of GeoJSON. `maps_main.py` does **not** read a `polygon.json`; if you drew the box on geojson.io, swap each pair.
-   - `route_config.gpx_path`: absolute path to the race GPX.
-   - Optional `route_config.mile_markers.total_miles` and `miles` (`[]` = start/finish only).
+2. **Config:** nothing to do. On the first run `maps_main.py` sees that `<Location>` is not in `location_configs.json`, copies the `"St. George Marathon"` entry, fills it in and saves it:
+   - `coordinates`: from `polygon.json` in the folder (swapped to lat first for you), or else the GPX bounding box padded 15% (`--pad`).
+   - `route_config.gpx_path`: the only `.gpx` in the folder.
+   - `mile_markers.total_miles`: the GPS distance unless you pass `--total-miles`.
+
+   Override any of these with `--gpx`, `--polygon`, `--total-miles` or `--template` on that first run. After that the flags are ignored; edit the entry in `location_configs.json` to change it.
 3. **Run:**
 
    ```bash

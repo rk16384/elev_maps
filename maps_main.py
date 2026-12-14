@@ -1949,6 +1949,134 @@ def downsample_dem(
 
     return dem_downsampled
 
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'location_configs.json')
+DEFAULT_ROUTE_TEMPLATE = "St. George Marathon"
+
+
+def _read_polygon_json(path: str) -> list:
+    """Return the outer ring of a GeoJSON polygon file as ``[lat, lon]`` pairs."""
+    with open(path) as f:
+        gj = json.load(f)
+    if gj.get("type") == "FeatureCollection":
+        gj = gj["features"][0]
+    if gj.get("type") == "Feature":
+        gj = gj["geometry"]
+    if gj.get("type") == "MultiPolygon":
+        ring = gj["coordinates"][0][0]
+    elif gj.get("type") == "Polygon":
+        ring = gj["coordinates"][0]
+    else:
+        raise ValueError(f"{path}: expected a Polygon, got {gj.get('type')}")
+    return [[round(lat, 6), round(lon, 6)] for lon, lat in ring]
+
+
+def _bbox_from_track(track_lonlat: list, pad_frac: float) -> list:
+    """Bounding box around a GPX track, padded by ``pad_frac`` of its span, as ``[lat, lon]`` pairs."""
+    lons = [p[0] for p in track_lonlat]
+    lats = [p[1] for p in track_lonlat]
+    pad_lon = (max(lons) - min(lons)) * pad_frac
+    pad_lat = (max(lats) - min(lats)) * pad_frac
+    n, s = max(lats) + pad_lat, min(lats) - pad_lat
+    e, w = max(lons) + pad_lon, min(lons) - pad_lon
+    box = [[n, w], [n, e], [s, e], [s, w], [n, w]]
+    return [[round(lat, 6), round(lon, 6)] for lat, lon in box]
+
+
+def _append_config_entry(name: str, entry: dict) -> None:
+    """Append ``entry`` under ``name`` to location_configs.json without reformatting the existing entries."""
+    import re
+
+    body = json.dumps(entry, indent=4)
+    # Keep short numeric arrays such as [lat, lon] and RGB colors on one line, like the hand-written entries.
+    body = re.sub(r'\[\s+(-?[\d.]+(?:,\s+-?[\d.]+)*)\s+\]',
+                  lambda m: '[' + re.sub(r',\s+', ', ', m.group(1)) + ']', body)
+    body = body.replace('\n', '\n    ')
+
+    with open(CONFIG_PATH) as f:
+        text = f.read()
+    close = text.rstrip().rfind('}')
+    head = text[:close].rstrip()
+    new_text = f'{head},\n    {json.dumps(name)}: {body}\n}}\n'
+    json.loads(new_text)  # refuse to write a file that no longer parses
+    with open(CONFIG_PATH, 'w') as f:
+        f.write(new_text)
+
+
+def ensure_location_config(location: str, base_dir: str, gpx: Optional[str] = None,
+                           polygon: Optional[str] = None, total_miles: Optional[float] = None,
+                           template: str = DEFAULT_ROUTE_TEMPLATE, pad: float = 0.15) -> None:
+    """Create a location_configs.json entry for ``location`` on its first run.
+
+    Does nothing if the entry already exists. Otherwise copies ``template`` and
+    fills in, from the location's folder (<base_dir>/gradientbounds/maps/<location>/)
+    unless given explicitly:
+      gpx      the only *.gpx in the folder (none: no route overlay)
+      polygon  polygon.json in the folder; without one, the GPX bounding box
+               padded by ``pad`` of its span on every side
+      total_miles  omitted unless given, so mile markers use the GPS distance
+    """
+    import copy
+    from gb_paths import maps_root
+
+    with open(CONFIG_PATH) as f:
+        configs = json.load(f)
+    if location in configs:
+        if any(v is not None for v in (gpx, polygon, total_miles)):
+            print(f"'{location}' already exists in location_configs.json; "
+                  f"ignoring --gpx/--polygon/--total-miles. Edit the entry to change them.")
+        return
+    if template not in configs:
+        raise SystemExit(f"Template '{template}' not found in location_configs.json")
+
+    folder = maps_root(base_dir) / location
+    print(f"'{location}' is not in location_configs.json; creating it from '{template}' "
+          f"(location folder: {folder})")
+
+    if gpx is None:
+        found = sorted(p for p in folder.glob("*.gpx") if not p.name.startswith("._")) if folder.is_dir() else []
+        if len(found) > 1:
+            raise SystemExit(f"Several GPX files in {folder}; choose one with --gpx: "
+                             + ", ".join(p.name for p in found))
+        gpx = str(found[0]) if found else None
+    if gpx is not None:
+        gpx = os.path.abspath(os.path.expanduser(gpx))
+        if not os.path.exists(gpx):
+            raise SystemExit(f"GPX not found: {gpx}")
+
+    if polygon is None and (folder / "polygon.json").exists():
+        polygon = str(folder / "polygon.json")
+    if polygon is not None:
+        coordinates = _read_polygon_json(os.path.expanduser(polygon))
+        print(f"  coordinates: from {polygon}")
+    elif gpx is not None:
+        coordinates = _bbox_from_track(load_gpx_track(gpx), pad)
+        print(f"  coordinates: GPX bounding box padded {pad:.0%}")
+    else:
+        raise SystemExit(f"No polygon.json or GPX in {folder}; pass --polygon or --gpx "
+                         f"so the map has a boundary.")
+
+    entry = copy.deepcopy(configs[template])
+    entry["type"] = "coordinates"
+    entry["coordinates"] = coordinates
+    if gpx is not None:
+        rc = entry.setdefault("route_config", {})
+        rc["gpx_path"] = gpx
+        mm = rc.setdefault("mile_markers", {})
+        mm["miles"] = []
+        if total_miles is not None:
+            mm["total_miles"] = total_miles
+        else:
+            mm.pop("total_miles", None)
+        print(f"  route: {gpx}"
+              + (f" ({total_miles} mi)" if total_miles is not None else " (GPS distance)"))
+    else:
+        entry.pop("route_config", None)
+        print("  route: none (no GPX)")
+
+    _append_config_entry(location, entry)
+    print(f"  saved '{location}' to {CONFIG_PATH}")
+
+
 def main() -> int:
     """CLI entry point for map generation.
     
@@ -1996,8 +2124,26 @@ The generated artifacts are saved to <base_dir>/gradientbounds/maps/<location>/:
         action="store_true",
         help="Skip the brightness/contrast window at the end (saved settings still apply)"
     )
+    first_run = parser.add_argument_group(
+        "first run",
+        "Used only when <location> is not yet in location_configs.json: the entry is "
+        "created from --template and saved. By default the GPX and polygon.json are "
+        "found in <base_dir>/gradientbounds/maps/<location>/.")
+    first_run.add_argument("--gpx", help="Route GPX (default: the only *.gpx in the location folder)")
+    first_run.add_argument("--polygon", help="GeoJSON boundary (default: polygon.json in the location "
+                                             "folder, else the GPX bounding box)")
+    first_run.add_argument("--total-miles", type=float,
+                           help="Official race distance for mile markers (default: GPS distance)")
+    first_run.add_argument("--template", default=DEFAULT_ROUTE_TEMPLATE,
+                           help=f"Existing entry to copy render settings from (default: '{DEFAULT_ROUTE_TEMPLATE}')")
+    first_run.add_argument("--pad", type=float, default=0.15,
+                           help="Padding around the GPX bounding box when there is no polygon, "
+                                "as a fraction of its span (default: 0.15)")
     args = parser.parse_args()
-    
+
+    ensure_location_config(args.location, args.base_dir, gpx=args.gpx, polygon=args.polygon,
+                           total_miles=args.total_miles, template=args.template, pad=args.pad)
+
     print(f"Generating map for: {args.location}")
     print(f"Base directory: {args.base_dir}")
     

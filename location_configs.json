@@ -648,5 +648,65 @@
             "water": true,
             "shadow": true
         }
+    },
+    "crusher": {
+        "type": "coordinates",
+        "coordinates": [
+            [38.057325, -112.20519],
+            [38.499508, -112.20519],
+            [38.499508, -112.645941],
+            [38.057325, -112.645941],
+            [38.057325, -112.20519]
+        ],
+        "common": {
+            "transparent_background": true,
+            "do_hillshade": true,
+            "do_elevation_coloring": false
+        },
+        "hillshade_config": {
+            "render_method": "blender",
+            "vertical_exaggeration": 12.0,
+            "sun_azimuth": 315,
+            "sun_altitude": 30,
+            "include_water": false,
+            "water_color": 70,
+            "transparent_background": true,
+            "gaussian_blur_sigma": 0.0,
+            "blender_config": {
+                "sun_intensity": 4.0,
+                "sun_angle": 8.0,
+                "ambient_strength": 0.2,
+                "base_color": [0.85, 0.85, 0.85],
+                "roughness": 0.8,
+                "subsurface": 0.05,
+                "z_scale": 0.25,
+                "target_dpi": 300,
+                "target_print_long_in": 30.0,
+                "tile_size": 2048,
+                "render_samples": 128,
+                "use_denoiser": true
+            }
+        },
+        "route_config": {
+            "gpx_path": "/Volumes/sandisk1/gradientbounds/maps/crusher/Crusher_in_the_Tushar.gpx",
+            "color": [205, 95, 30],
+            "outline_color": [255, 255, 255],
+            "line_width_px": 24,
+            "outline_width_px": null,
+            "opacity": 255,
+            "mile_markers": {
+                "miles": [],
+                "radius_px": 80,
+                "start_color": [40, 160, 70]
+            }
+        },
+        "cache": {
+            "dem": true,
+            "state_boundary": true,
+            "hillshade": true,
+            "elevation_coloring": true,
+            "water": true,
+            "shadow": true
+        }
     }
 }

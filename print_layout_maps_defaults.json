@@ -112,18 +112,6 @@
       "subtitle_weight": 300,
       "logo_width_pct": 3.5,
       "logo_margin_in": 0.5
-    },
-    "30x20": {
-      "width_in": 30,
-      "height_in": 20,
-      "title_pt": 64,
-      "subtitle_pt": 40,
-      "line_spacing_pt": 26,
-      "band_in": 2.5,
-      "title_weight": 300,
-      "subtitle_weight": 300,
-      "logo_width_pct": 3.0,
-      "logo_margin_in": 0.5
     }
   }
 }
