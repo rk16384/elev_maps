@@ -1536,7 +1536,10 @@ def generate_map(create_debug_grid=False,
         )
 
         # save water mask to image
-        save_to_image(map_data.water_mask, 'water_mask_debug', map_data)
+        if map_data.water_mask is not None:
+            save_to_image(map_data.water_mask, 'water_mask_debug', map_data)
+        else:
+            print("No water mask; rendering without water.")
 
     # TEST ___________________
     # Debug: save raw DEM as image to check for artifacts
@@ -1859,16 +1862,17 @@ def downsample_dem(
         return dem_data
     
     nodata_val = dem_data.rio.nodata
-    if nodata_val is None and np.any(np.isclose(dem_data.values, -9999)):
+    if nodata_val is None and (dem_data.values == -9999).any():
         nodata_val = -9999.0
         dem_data = dem_data.rio.write_nodata(nodata_val)
         print(f"Setting nodata to {nodata_val} before downsampling")
 
-    elevation = dem_data.values.squeeze().astype(np.float64)
+    # float32 + exact compare: at ~575 MP a float64 copy plus np.isclose temporaries is >10 GB
+    elevation = dem_data.values.squeeze().astype(np.float32)
     original_shape = elevation.shape
 
     if nodata_val is not None:
-        nodata_mask = np.isclose(elevation, nodata_val)
+        nodata_mask = elevation == np.float32(nodata_val)
         elevation[nodata_mask] = np.nan
     else:
         nodata_mask = np.zeros_like(elevation, dtype=bool)

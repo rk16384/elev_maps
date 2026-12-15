@@ -352,9 +352,13 @@ class ElevationLayer(BaseLayer):
         mosaic_cache_path, metadata = self._get_cache_filepath(polygon_geom, resolution='mosaic', is_tile=False)
         if use_cache and os.path.exists(mosaic_cache_path):
             print(f"Loading cached mosaic DEM from {mosaic_cache_path}")
-            mosaic = rioxarray.open_rasterio(mosaic_cache_path).squeeze()
-            mosaic = mosaic * vertical_exaggeration
-            return mosaic, metadata, None
+            try:
+                mosaic = rioxarray.open_rasterio(mosaic_cache_path).squeeze()
+                mosaic = mosaic * vertical_exaggeration
+                return mosaic, metadata, None
+            except Exception as e:
+                print(f"Cached mosaic is unreadable ({e}); deleting and rebuilding.")
+                os.remove(mosaic_cache_path)
 
         min_tile_size = 0.005  # Approx 500m, the base case for recursion
         processed_tiles = []
@@ -540,8 +544,11 @@ class ElevationLayer(BaseLayer):
         mosaic_da = mosaic_da * vertical_exaggeration
 
         print("Saving final mosaic to cache...")
-        mosaic_da.rio.to_raster(mosaic_cache_path)
-        
+        # Write to a temp file and rename, so an interrupted write can't leave a corrupt cache file
+        tmp_path = mosaic_cache_path[:-4] + ".partial.tif"
+        mosaic_da.rio.to_raster(tmp_path)
+        os.replace(tmp_path, mosaic_cache_path)
+
         # Return the tiles list for potential debugging/visualization if needed
         initial_tiles = [box(x, y, x + initial_tile_size, y + initial_tile_size) for x in x_coords for y in y_coords]
         
@@ -700,6 +707,75 @@ class WaterLayer(BaseLayer):
             f"{self.name}_{self.location_name}_{bbox_str}{area_str}.geojson"
         )
 
+    NHD_PAGE_SIZE = 1000      # below the server's 2000-record cap, and smaller pages time out less
+    NHD_MAX_PAGES = 200
+    NHD_RETRY_DELAYS = (5, 15, 30, 60)  # seconds to wait before each retry
+
+    def _nhd_get(self, url: str, params: dict) -> dict:
+        """GET an NHD query with retries on timeouts, connection errors, 403 and 5xx."""
+        import time
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+            'Accept': 'application/json',
+        }
+        last_err = None
+        for attempt, delay in enumerate((0,) + self.NHD_RETRY_DELAYS):
+            if delay:
+                print(f"    retry {attempt}/{len(self.NHD_RETRY_DELAYS)} in {delay}s ({last_err})")
+                time.sleep(delay)
+            try:
+                response = requests.get(url, params=params, timeout=(15, 120), headers=headers)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                last_err = type(e).__name__
+                continue
+            if response.status_code == 403 or response.status_code >= 500:
+                last_err = f"HTTP {response.status_code}"
+                continue
+            response.raise_for_status()
+            data = response.json()
+            if "error" in data:  # ArcGIS reports errors with HTTP 200
+                last_err = f"server error {data['error'].get('code')}: {data['error'].get('message')}"
+                continue
+            return data
+        raise RuntimeError(f"gave up after {len(self.NHD_RETRY_DELAYS) + 1} attempts: {last_err}")
+
+    def _query_nhd_layer(self, layer: int, bbox, where_clause: str) -> Optional[gpd.GeoDataFrame]:
+        """Query one NHD MapServer layer, paging past the server's record cap."""
+        url = f"https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/{layer}/query"
+        features, seen_ids = [], set()
+        for page in range(self.NHD_MAX_PAGES):
+            params = {
+                "geometry": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}",
+                "geometryType": "esriGeometryEnvelope",
+                "spatialRel": "esriSpatialRelIntersects",
+                "outFields": "*",
+                "returnGeometry": "true",
+                "f": "geojson",
+                "inSR": 4326,
+                "outSR": 4326,
+                "where": where_clause,
+                "resultOffset": page * self.NHD_PAGE_SIZE,
+                "resultRecordCount": self.NHD_PAGE_SIZE,
+            }
+            data = self._nhd_get(url, params)
+            page_features = data.get("features", [])
+            ids = [f.get("id") for f in page_features]
+            # Guard against a server that ignores resultOffset and returns the same page forever
+            if ids and ids[0] is not None and ids[0] in seen_ids:
+                break
+            seen_ids.update(i for i in ids if i is not None)
+            features.extend(page_features)
+            more = data.get("exceededTransferLimit") or data.get("properties", {}).get("exceededTransferLimit")
+            if len(page_features) < self.NHD_PAGE_SIZE and not more:
+                break
+            if page > 0 and page % 5 == 0:
+                print(f"    layer {layer}: {len(features)} features so far...")
+        else:
+            print(f"WARNING: layer {layer} hit the {self.NHD_MAX_PAGES}-page limit; results may be truncated.")
+        if not features:
+            return None
+        return gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+
     def _fetch_from_source(self, polygon_geom: Polygon, min_area_km2: float = 0.0) -> gpd.GeoDataFrame:
         """
         Fetch water features from NHD.
@@ -758,7 +834,8 @@ class WaterLayer(BaseLayer):
             ]
 
             base_where_clause = f"FCode IN ({','.join(map(str, include_fcodes))})"
-            
+            failed_layers = []
+
             for layer in layers:
                 # Add area filter for polygon layers, but not for line layers
                 if layer in [7, 8, 9, 10, 11, 12] and min_area_km2 > 0:
@@ -767,46 +844,21 @@ class WaterLayer(BaseLayer):
                 else:
                     where_clause = base_where_clause
                 
-                encoded_where = quote(where_clause)
-                
-                nhd_url = (
-                    "https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/"
-                    f"{layer}/query?"
-                    f"geometry={bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}&"
-                    "geometryType=esriGeometryEnvelope&"
-                    "spatialRel=esriSpatialRelIntersects&"
-                    "outFields=*&"
-                    "returnGeometry=true&"
-                    "f=geojson&"
-                    "inSR=4326&outSR=4326&"
-                    f"where={encoded_where}"
-                )
-                
-                # Add headers to avoid 403 errors
-                headers = {
-                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-                    'Accept': 'application/json',
-                }
-                
-                response = requests.get(nhd_url, timeout=60, headers=headers)
-                if response.status_code == 403:
-                    print(f"Layer {layer}: 403 Forbidden - may be rate limited, waiting 5s...")
-                    import time
-                    time.sleep(5)
-                    response = requests.get(nhd_url, timeout=60, headers=headers)
-                
-                if response.status_code != 200:
-                    print(f"Layer {layer}: HTTP {response.status_code}")
-                    continue
-                    
-                if response.status_code == 200 and response.text:
-                    try:
-                        water_features = gpd.read_file(io.StringIO(response.text))
-                        if not water_features.empty:
-                            all_water_features.append(water_features)
-                            print(f"Found {len(water_features)} water features in layer {layer}")
-                    except Exception as e:
-                        print(f"Could not parse GeoJSON for layer {layer}: {e}")
+                try:
+                    water_features = self._query_nhd_layer(layer, bbox, where_clause)
+                except Exception as e:
+                    # Keep the layers that did succeed; just don't cache an incomplete result
+                    # The server is likely down; don't spend minutes of retries on each remaining layer
+                    print(f"WARNING: Layer {layer} failed after retries ({e}); skipping remaining layers.")
+                    failed_layers.extend(layers[layers.index(layer):])
+                    break
+                if water_features is not None and not water_features.empty:
+                    all_water_features.append(water_features)
+                    print(f"Found {len(water_features)} water features in layer {layer}")
+
+            if failed_layers:
+                print(f"WARNING: NHD layers {failed_layers} could not be fetched; water will be incomplete "
+                      f"and will NOT be cached (rerun later to retry).")
 
             if not all_water_features:
                 return None
@@ -817,7 +869,8 @@ class WaterLayer(BaseLayer):
             # Filter out these FCodes
             if 'FCODE' in water_bodies_gdf.columns:
                 water_bodies_gdf = water_bodies_gdf[~water_bodies_gdf['FCODE'].isin(exclude_fcodes)]
-            
+
+            water_bodies_gdf.attrs["incomplete"] = bool(failed_layers)
             return water_bodies_gdf
 
         except Exception as e:
@@ -1081,8 +1134,12 @@ class WaterLayer(BaseLayer):
             water_features = self._load_from_cache(cache_path)
         else:
             water_features = self._fetch_from_source(polygon_geom, min_area_km2=min_area_km2)
-            if water_features is not None:
+            if water_features is not None and not water_features.attrs.get("incomplete"):
                 self._save_to_cache(water_features, cache_path)
+
+        if water_features is None or water_features.empty:
+            print("WARNING: No water features available; continuing without water.")
+            return None
 
         # After getting water features but before rasterizing
         if state_polygon is not None and water_filter_config is not None:

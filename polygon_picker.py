@@ -4,6 +4,7 @@ Replaces the geojson.io -> copy -> new folder -> paste workflow.
 
 Usage:
     python polygon_picker.py                 # opens the picker in your browser
+    python polygon_picker.py lotoja          # load lotoja's current area (and route) to edit
     python polygon_picker.py --base-dir /Volumes/sandisk1
     python polygon_picker.py --port 8765 --no-browser
 
@@ -22,6 +23,12 @@ The file goes to <base>/gradientbounds/mountains/<name>/polygon.json or
 <base>/gradientbounds/maps/<name>/polygon.json, as a FeatureCollection with one
 Polygon feature (the same format geojson.io exports).
 
+With a name, the picker opens on that location's current area: its polygon.json, or
+for a map without one, the coordinates in location_configs.json. A map's GPX route
+is drawn for reference. Saving a map that already has a location_configs.json entry
+also updates that entry's coordinates (maps_main.py only reads polygon.json when it
+first creates an entry), so the next maps_main.py run uses the new area.
+
 Needs only the Python standard library. The page loads Leaflet and map tiles from the web.
 """
 from __future__ import annotations
@@ -30,10 +37,12 @@ import argparse
 import json
 import re
 import threading
+import xml.etree.ElementTree as ET
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import config_io
 import gb_paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
@@ -73,7 +82,79 @@ def validate_ring(ring) -> str | None:
     return None
 
 
-def make_handler(base: str | None, stop_event: threading.Event):
+def _read_ring_lonlat(path: Path) -> list[list[float]]:
+    """Outer ring of a GeoJSON polygon file as [lon, lat] pairs."""
+    gj = json.loads(path.read_text())
+    if gj.get("type") == "FeatureCollection":
+        gj = gj["features"][0]
+    if gj.get("type") == "Feature":
+        gj = gj["geometry"]
+    if gj.get("type") == "MultiPolygon":
+        return gj["coordinates"][0][0]
+    if gj.get("type") == "Polygon":
+        return gj["coordinates"][0]
+    raise ValueError(f"{path}: expected a Polygon, got {gj.get('type')}")
+
+
+def _read_gpx_latlon(path: Path, max_points: int = 3000) -> list[list[float]]:
+    """Track (or route) points of a GPX file as [lat, lon], thinned for display."""
+    pts = []
+    for el in ET.parse(path).getroot().iter():
+        if el.tag.rsplit("}", 1)[-1] in ("trkpt", "rtept"):
+            pts.append([float(el.get("lat")), float(el.get("lon"))])
+    step = max(1, len(pts) // max_points)
+    return pts[::step]
+
+
+def load_initial(name: str, kind: str | None, base: str | None) -> dict:
+    """What the page opens on for `python polygon_picker.py <name>`."""
+    configs = config_io.load_configs()
+    entry = configs.get(name)
+    if kind is None:
+        if target_dir("map", name, base).exists() or entry is not None:
+            kind = "map"
+        elif target_dir("mountain", name, base).exists():
+            kind = "mountain"
+        else:
+            kind = "map"
+    init = {"name": name, "kind": kind, "ring": None, "source": None, "route": None}
+
+    poly_path = target_dir(kind, name, base) / "polygon.json"
+    if poly_path.exists():
+        init["ring"] = _read_ring_lonlat(poly_path)
+        init["source"] = str(poly_path)
+    elif kind == "map" and entry and entry.get("coordinates"):
+        init["ring"] = [[lon, lat] for lat, lon in entry["coordinates"]]
+        init["source"] = f"location_configs.json ({name})"
+
+    gpx = ((entry or {}).get("route_config") or {}).get("gpx_path")
+    if kind == "map" and gpx:
+        gpx_path = Path(gpx)
+        if not gpx_path.is_absolute():
+            gpx_path = Path(__file__).resolve().parent / gpx_path
+        if gpx_path.exists():
+            try:
+                init["route"] = _read_gpx_latlon(gpx_path)
+            except (ET.ParseError, TypeError, ValueError) as e:
+                print(f"Could not read route {gpx_path}: {e}")
+    return init
+
+
+def update_config_coordinates(name: str, ring: list[list[float]]) -> bool:
+    """Point an existing map entry in location_configs.json at the saved area."""
+    configs = config_io.load_configs()
+    entry = configs.get(name)
+    if entry is None or entry.get("type") != "coordinates":
+        return False
+    coords = [[round(lat, 6), round(lon, 6)] for lon, lat in ring]
+    if coords[0] != coords[-1]:
+        coords.append(list(coords[0]))
+    entry["coordinates"] = coords
+    config_io.save_configs(configs)
+    return True
+
+
+def make_handler(base: str | None, stop_event: threading.Event, initial: dict | None = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # keep the terminal quiet
             pass
@@ -92,6 +173,8 @@ def make_handler(base: str | None, stop_event: threading.Event):
         def do_GET(self):
             if self.path in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            elif self.path == "/initial":
+                self._json(200, initial or {})
             elif self.path == "/info":
                 self._json(200, {
                     "gb_root": str(gb_paths.gb_root(base)),
@@ -155,21 +238,43 @@ def make_handler(base: str | None, stop_event: threading.Event):
             fc = build_feature_collection(ring)
             poly_path.write_text(json.dumps(fc, indent=2))
             print(f"Saved {poly_path}  ({len(fc['features'][0]['geometry']['coordinates'][0]) - 1} points)")
-            return self._json(200, {"ok": True, "path": str(poly_path)})
+            config_updated = False
+            if kind == "map":
+                try:
+                    config_updated = update_config_coordinates(name, fc["features"][0]["geometry"]["coordinates"][0])
+                except Exception as e:  # polygon.json is saved either way
+                    print(f"Could not update location_configs.json: {e}")
+                if config_updated:
+                    print(f"Updated coordinates of '{name}' in location_configs.json")
+            return self._json(200, {"ok": True, "path": str(poly_path), "config_updated": config_updated})
 
     return Handler
 
 
 def main():
     parser = argparse.ArgumentParser(description="Draw an area on a map and save polygon.json.")
+    parser.add_argument("name", nargs="?", default=None,
+                        help="Existing map or mountain to open and edit (e.g. lotoja).")
+    parser.add_argument("--kind", choices=("map", "mountain"), default=None,
+                        help="With a name: whether it is a map or a mountain (default: detect).")
     parser.add_argument("--base-dir", default=None,
                         help="Drive root (default: $ELEV_MAPS_BASE_DIR or /Volumes/sandisk1).")
     parser.add_argument("--port", type=int, default=0, help="Port (default: any free port).")
     parser.add_argument("--no-browser", action="store_true", help="Don't open a browser.")
     args = parser.parse_args()
 
+    initial = None
+    if args.name:
+        initial = load_initial(args.name, args.kind, args.base_dir)
+        if initial["ring"]:
+            print(f"Loaded {initial['kind']} '{args.name}' from {initial['source']}")
+        else:
+            print(f"No saved area for '{args.name}'; draw one and Save.")
+        if initial["route"]:
+            print(f"Showing route ({len(initial['route'])} points)")
+
     stop_event = threading.Event()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.base_dir, stop_event))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.base_dir, stop_event, initial))
     url = f"http://127.0.0.1:{server.server_address[1]}/"
 
     root = gb_paths.gb_root(args.base_dir)
@@ -650,7 +755,10 @@ $('save').onclick = async () => {
     if (!confirm(j.error + '\n\nOverwrite it?')) { msg('Not saved.', 'err'); return; }
     [status, j] = await post('/save', { kind, name, ring, overwrite: true });
   }
-  if (j.ok) { msg('Saved ' + j.path, 'ok'); checkPath(); } else msg(j.error, 'err');
+  if (j.ok) {
+    msg('Saved ' + j.path + (j.config_updated ? ' and updated location_configs.json' : ''), 'ok');
+    checkPath();
+  } else msg(j.error, 'err');
 };
 
 $('copy').onclick = async () => {
@@ -666,6 +774,54 @@ $('quit').onclick = async () => {
 };
 
 fetch('/info').then(r => r.json()).then(j => { if (!j.mounted) msg(j.gb_root + ' not found. Mount the drive before saving.', 'err'); });
+
+// ---------- open an existing location (python polygon_picker.py <name>) ----------
+function setSeg(id, attr, val) {
+  $(id).querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset[attr] === val));
+}
+
+// The ratio option matching a rectangle's ground ratio (within 0.5%), or 'free'.
+function matchRatio(r) {
+  const R = Math.max(r, 1 / r);
+  for (const o of $('ratio').options) {
+    if (o.value === 'free') continue;
+    const [a, b] = o.value.split(':').map(Number);
+    if (Math.abs(Math.max(a, b) / Math.min(a, b) / R - 1) < 0.005) return o.value;
+  }
+  return 'free';
+}
+
+fetch('/initial').then(r => r.json()).then(init => {
+  if (!init.name) return;
+  kind = init.kind; setSeg('kind', 'k', kind);
+  $('name').value = init.name; checkPath();
+  const bounds = L.latLngBounds([]);
+  if (init.route && init.route.length) {
+    L.polyline(init.route, { color: '#1c7ed6', weight: 3, opacity: 0.9, interactive: false }).addTo(map);
+    init.route.forEach(p => bounds.extend(p));
+  }
+  if (init.ring && init.ring.length >= 3) {
+    let pts = init.ring.map(([lon, lat]) => L.latLng(lat, lon));
+    if (pts.length > 1 && pts[0].equals(pts.at(-1))) pts = pts.slice(0, -1);
+    const lats = [...new Set(pts.map(p => p.lat.toFixed(7)))], lons = [...new Set(pts.map(p => p.lng.toFixed(7)))];
+    if (pts.length === 4 && lats.length === 2 && lons.length === 2) {
+      const b = L.latLngBounds(pts);
+      rect = { s: b.getSouth(), n: b.getNorth(), w: b.getWest(), e: b.getEast() };
+      const cLat = (rect.s + rect.n) / 2;
+      const r = (rect.e - rect.w) * mLon(cLat) / ((rect.n - rect.s) * mLat(cLat));
+      orient = r >= 1 ? 'landscape' : 'portrait'; setSeg('orient', 'o', orient);
+      $('ratio').value = matchRatio(r);
+      setSeg('modes', 'mode', 'rect'); setMode('rect');
+    } else {
+      polyPts = pts; polyClosed = true;
+      setSeg('modes', 'mode', 'poly'); setMode('poly');
+    }
+    pts.forEach(p => bounds.extend(p));
+    redraw();
+    msg('Loaded ' + init.name + ' from ' + init.source + '. Edit it and Save to overwrite.', 'ok');
+  }
+  if (bounds.isValid()) map.fitBounds(bounds, { padding: [30, 30] });
+});
 </script>
 </body>
 </html>
