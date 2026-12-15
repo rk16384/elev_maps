@@ -446,6 +446,11 @@ class ElevationLayer(BaseLayer):
                         child_dems.extend(_process_tile(box(t_minx, t_miny, midx, midy), f"{tile_id}.3"))
                         child_dems.extend(_process_tile(box(midx, t_miny, t_maxx, midy), f"{tile_id}.4"))
                         return child_dems
+                    elif "flat" in error_str:
+                        # Flat at one resolution (e.g. a lake surface) means flat at all of them;
+                        # skip the remaining fetches and log the tile as unavailable.
+                        print(f"INFO: Tile {tile_id} is flat at {res}m. Skipping other resolutions.")
+                        break
                     else:
                         print(f"INFO: Tile {tile_id} at {res}m failed. Trying next resolution. Error: {e.__cause__ or e}")
                         continue
@@ -1052,24 +1057,11 @@ class WaterLayer(BaseLayer):
             print("No water features remaining after filtering")
             return gpd.GeoDataFrame(columns=water_features.columns, crs=water_features.crs)
 
-    def get_water_mask(self, polygon_geom: Polygon, dem_data: xarray.DataArray,
-                      use_cache: bool = True, min_area_km2: Optional[float] = None,
-                      state_polygon: Optional[Polygon] = None, 
-                      water_filter_config: Optional[dict] = None) -> np.ndarray:
-        """
-        Main method to get water mask with configurable filtering.
-        
-        Args:
-            polygon_geom: Shapely Polygon defining the area of interest
-            dem_data: DEM data to match dimensions and transform
-            use_cache: Whether to use cached data
-            min_area_km2: The minimum area in square kilometers for a water feature to be included.
-            state_polygon: State boundary polygon for filtering
-            water_filter_config: Configuration for water filtering
-            
-        Returns:
-            numpy.ndarray: Binary mask where True indicates water
-        """
+    def get_water_features(self, polygon_geom: Polygon,
+                           use_cache: bool = True, min_area_km2: Optional[float] = None,
+                           state_polygon: Optional[Polygon] = None,
+                           water_filter_config: Optional[dict] = None) -> Optional[gpd.GeoDataFrame]:
+        """Fetch (or load cached) water features, filtered/clipped like get_water_mask uses them."""
         # If no minimum area is specified, calculate a reasonable default
         # based on the total size of the map area to avoid fetching tiny features.
         if min_area_km2 is None:
@@ -1101,6 +1093,22 @@ class WaterLayer(BaseLayer):
             water_features = water_features.clip(state_polygon)
             print(f"Water features after clipping to state boundary: {len(water_features)}")
 
+        return water_features
+
+    def get_water_mask(self, polygon_geom: Polygon, dem_data: xarray.DataArray,
+                      use_cache: bool = True, min_area_km2: Optional[float] = None,
+                      state_polygon: Optional[Polygon] = None, 
+                      water_filter_config: Optional[dict] = None) -> np.ndarray:
+        """
+        Main method to get water mask with configurable filtering.
+
+        Returns:
+            numpy.ndarray: Binary mask where True indicates water
+        """
+        water_features = self.get_water_features(polygon_geom, use_cache=use_cache,
+                                                 min_area_km2=min_area_km2,
+                                                 state_polygon=state_polygon,
+                                                 water_filter_config=water_filter_config)
         return self.create_water_mask(water_features, dem_data)
 
 class StateBoundaryLayer(BaseLayer):

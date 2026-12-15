@@ -1,15 +1,17 @@
 """
 Hillshade brightness and contrast adjustment editor.
 
-Runs at the end of maps_main.py, or on its own. Adjusts the terrain only;
+Runs at the end of maps_main.py, or on its own. Adjusts the land only;
 the GPX route is kept on a separate layer and composited on top afterwards,
-so the line and mile markers keep their colors.
+so the line and mile markers keep their colors, and water pixels (from the
+water mask) are restored from the base, so the water color is never re-toned.
 
 Files in gradientbounds/maps/<location>/ (written by maps_main.py):
     <location>_print_hillshade_base.png  terrain, unadjusted, no route
     <location>_print_route.png           route + markers on transparent (optional)
+    <location>_print_water.png           water mask, white = water (optional)
     <location>_hillshade_adjust.json     saved brightness / contrast
-    <location>_print_hillshade.png       = adjust(base) + route  (used by maps_print_layout.py)
+    <location>_print_hillshade.png       = adjust(land of base) + route  (used by maps_print_layout.py)
 
 The adjustment always starts from the base, so saving repeatedly never stacks.
 
@@ -102,12 +104,16 @@ def _paths(cache_dir: Path, location: str) -> dict[str, Path]:
     return {
         "base": cache_dir / f"{location}_print_hillshade_base.png",
         "route": cache_dir / f"{location}_print_route.png",
+        "water": cache_dir / f"{location}_print_water.png",
         "settings": cache_dir / f"{location}_hillshade_adjust.json",
         "out": cache_dir / f"{location}_print_hillshade.png",
     }
 
 
-def _load_base_and_route(cache_dir: Path, location: str) -> tuple[Image.Image, Image.Image | None]:
+def _load_base_and_route(
+    cache_dir: Path, location: str
+) -> tuple[Image.Image, Image.Image | None, Image.Image | None]:
+    """Return (base RGBA, route RGBA or None, water mask L or None), all at the base size."""
     paths = _paths(cache_dir, location)
     if not paths["base"].exists():
         if not paths["out"].exists():
@@ -124,24 +130,30 @@ def _load_base_and_route(cache_dir: Path, location: str) -> tuple[Image.Image, I
     route = Image.open(paths["route"]).convert("RGBA") if paths["route"].exists() else None
     if route is not None and route.size != base.size:
         route = route.resize(base.size, Image.Resampling.LANCZOS)
-    return base, route
+    water = Image.open(paths["water"]).convert("L") if paths["water"].exists() else None
+    if water is not None and water.size != base.size:
+        water = water.resize(base.size, Image.Resampling.NEAREST)
+    return base, route, water
 
 
-def _compose(base: Image.Image, route: Image.Image | None, brightness: float, contrast: float) -> Image.Image:
+def _compose(base: Image.Image, route: Image.Image | None, brightness: float, contrast: float,
+             water: Image.Image | None = None) -> Image.Image:
     img = apply_adjustments(base, brightness, contrast)
+    if water is not None and (brightness, contrast) != (1.0, 1.0):
+        img = Image.composite(base, img, water)  # water keeps its unadjusted color
     return Image.alpha_composite(img, route) if route is not None else img
 
 
 def compose_print_hillshade(cache_dir: Path, location: str) -> Path:
     """Write <location>_print_hillshade.png = adjust(base) + route, using saved settings."""
     paths = _paths(cache_dir, location)
-    base, route = _load_base_and_route(cache_dir, location)
+    base, route, water = _load_base_and_route(cache_dir, location)
     settings = load_adjustment_settings(paths["settings"])
     b = float(settings.get("brightness", 1.0))
     c = float(settings.get("contrast", 1.0))
     if (b, c) != (1.0, 1.0):
         print(f"Applying hillshade adjustments: brightness={b:.2f}, contrast={c:.2f}")
-    _compose(base, route, b, c).save(paths["out"])
+    _compose(base, route, b, c, water).save(paths["out"])
     return paths["out"]
 
 
@@ -159,7 +171,7 @@ def run_editor(
     settings_path = settings_path or paths["settings"]
     hillshade_path = paths["out"]
     try:
-        original, route = _load_base_and_route(cache_dir, location)
+        original, route, water = _load_base_and_route(cache_dir, location)
     except FileNotFoundError as exc:
         print(f"Error: {exc}")
         return
@@ -180,7 +192,8 @@ def run_editor(
     work_size = (max(1, int(w * work_scale)), max(1, int(h * work_scale)))
     work_original = original.resize(work_size, Image.Resampling.LANCZOS)
     work_route = route.resize(work_size, Image.Resampling.LANCZOS) if route is not None else None
-    previews = {"original": None, "route": None}
+    work_water = water.resize(work_size, Image.Resampling.NEAREST) if water is not None else None
+    previews = {"original": None, "route": None, "water": None}
 
     def fit_preview(max_w: int, max_h: int) -> None:
         s = min(max_w / work_size[0], max_h / work_size[1], 1.0)
@@ -191,11 +204,14 @@ def run_editor(
         previews["original"] = work_original.resize(size, Image.Resampling.LANCZOS)
         previews["route"] = (work_route.resize(size, Image.Resampling.LANCZOS)
                              if work_route is not None else None)
+        previews["water"] = (work_water.resize(size, Image.Resampling.NEAREST)
+                             if work_water is not None else None)
 
     def render_preview() -> Image.Image:
         if show_original.get():
             return _compose(previews["original"], previews["route"], 1.0, 1.0)
-        return _compose(previews["original"], previews["route"], state["brightness"], state["contrast"])
+        return _compose(previews["original"], previews["route"], state["brightness"], state["contrast"],
+                        previews["water"])
 
     def refresh_display() -> None:
         photo = ImageTk.PhotoImage(render_preview())
@@ -239,7 +255,7 @@ def run_editor(
         root.after(2000, lambda: status_var.set(_default_status()))
 
     def save_result() -> None:
-        _compose(original, route, state["brightness"], state["contrast"]).save(hillshade_path)
+        _compose(original, route, state["brightness"], state["contrast"], water).save(hillshade_path)
 
         settings = {
             "brightness": state["brightness"],

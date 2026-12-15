@@ -228,6 +228,7 @@ class MapData:
         """Get default file extension for component"""
         extensions = {
             'dem': '.tif',
+            'dem_filled': '.tif',
             'hillshade': '.pkl',  # Changed to pickle
             'elevation_coloring': '.pkl',  # Changed to pickle
             'water': '.geojson',
@@ -238,29 +239,37 @@ class MapData:
         return extensions.get(component, '.pkl')
 
     def save_to_cache(self, component: str, data, **kwargs):
-        """Save data to cache for a specific component"""
+        """Save data to cache for a specific component.
+
+        Writes to a temporary file and renames it into place, so a failed write
+        (e.g. the external drive dropping out) never leaves a partial cache file
+        that a later run would load as if it were complete.
+        """
         cache_path = self.get_cache_path(component, kwargs.get('extension'))
-        
+        root, ext = os.path.splitext(cache_path)
+        tmp_path = f"{root}.partial{ext}"
+
         try:
-            if component == 'dem':
-                data.rio.to_raster(cache_path)
-            elif component in ['hillshade', 'elevation_coloring', 'shadow', 'state_mask']:
-                # Use pickle for images to avoid PIL size limits
-                import pickle
-                with open(cache_path, 'wb') as f:
-                    pickle.dump(data, f)
+            if component in ('dem', 'dem_filled'):
+                data.rio.to_raster(tmp_path)
             elif component in ['water', 'state_boundary']:
-                data.to_file(cache_path, driver='GeoJSON')
+                data.to_file(tmp_path, driver='GeoJSON')
             else:
-                # Generic pickle fallback
+                # Pickle for images (avoids PIL size limits) and everything else
                 import pickle
-                with open(cache_path, 'wb') as f:
+                with open(tmp_path, 'wb') as f:
                     pickle.dump(data, f)
-            
+            os.replace(tmp_path, cache_path)
+
             print(f"Saved {component} to cache: {cache_path}")
             return cache_path
         except Exception as e:
             print(f"Error saving {component} to cache: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             return None
 
     def load_from_cache(self, component: str, **kwargs):
@@ -271,7 +280,7 @@ class MapData:
             return None
         
         try:
-            if component == 'dem':
+            if component in ('dem', 'dem_filled'):
                 import rioxarray
                 return rioxarray.open_rasterio(cache_path)
             elif component in ['hillshade', 'elevation_coloring', 'shadow', 'state_mask']:

@@ -120,7 +120,91 @@ def norm_hillshade(dem, sun_azimuth, sun_altitude):
     return hillshade_data
 
 
-def interpolate_dem_nodata(dem_data, location_polygon, max_search_distance=1000):
+def _water_body_polygons_for_dem(water_layer, map_data):
+    """Water-body polygons (lakes, reservoirs; not river lines) in the DEM's CRS.
+
+    Overlapping features (NHD has small- and large-scale versions of the same lake)
+    are merged, then split into separate bodies so each one gets its own level.
+    """
+    from shapely.ops import unary_union
+    try:
+        features = water_layer.get_water_features(
+            polygon_geom=map_data.location_polygon,
+            use_cache=map_data.use_cache_water,
+            state_polygon=map_data.location_polygon,
+            water_filter_config=map_data.location_config.get('water_filter_config', None),
+        )
+    except Exception as e:
+        print(f"Could not load water features for nodata fill ({e}); interpolating everything.")
+        return None
+    if features is None or features.empty:
+        return None
+    features = features.to_crs(map_data.dem_data.rio.crs)
+    polys = [g for g in features.geometry
+             if g is not None and not g.is_empty and g.geom_type in ('Polygon', 'MultiPolygon')]
+    if not polys:
+        return None
+    merged = unary_union(polys)
+    return list(getattr(merged, 'geoms', [merged]))
+
+
+def _water_surface_level(values):
+    """Water surface elevation from DEM values under one water body.
+
+    The surface is the most common value (DEMs store open water as one flat value);
+    outlines can also cover higher shore or playa, so a median would sit too high.
+    """
+    if values.size > 5_000_000:
+        values = values[:: values.size // 5_000_000]
+    vals, counts = np.unique(np.round(values, 1), return_counts=True)
+    return float(vals[np.argmax(counts)])
+
+
+def _flatten_water_bodies(dem_values, transform, water_polygons):
+    """Set every pixel under each water body to that body's flat surface level.
+
+    Water is painted over these pixels later, so real or filled terrain there only
+    adds shading artifacts (tile seams, steps) and shadows onto the shore. Flat
+    water still catches cast shadows from nearby terrain.
+    """
+    from rasterio.windows import from_bounds, Window, transform as window_transform
+    h, w = dem_values.shape
+    full = Window(0, 0, w, h)
+    total = 0
+    for poly in sorted(water_polygons, key=lambda g: g.area, reverse=True):
+        try:
+            win = from_bounds(*poly.bounds, transform=transform).round_offsets().round_lengths()
+            win = win.intersection(full)
+        except Exception:
+            continue  # outside the DEM
+        r0, c0 = int(win.row_off), int(win.col_off)
+        r1, c1 = r0 + int(win.height), c0 + int(win.width)
+        if r1 <= r0 or c1 <= c0:
+            continue
+        sub = dem_values[r0:r1, c0:c1]
+        mask = rasterize([poly], out_shape=sub.shape,
+                         transform=window_transform(Window(c0, r0, c1 - c0, r1 - r0), transform),
+                         fill=0, dtype=np.uint8).astype(bool)
+        if not mask.any():
+            continue
+        under = sub[mask]
+        valid = under[~np.isnan(under)]
+        if valid.size:
+            level = _water_surface_level(valid)
+        else:
+            # No data under this body at all: use the lowest nearby shore.
+            ring = sub[~mask]
+            ring = ring[~np.isnan(ring)]
+            if not ring.size:
+                continue
+            level = float(np.percentile(ring, 5))
+        sub[mask] = level
+        total += int(mask.sum())
+    if total:
+        print(f"Flattened {total:,} pixels under {len(water_polygons)} water bodies to their surface levels")
+
+
+def interpolate_dem_nodata(dem_data, location_polygon, max_search_distance=1000, water_polygons=None):
     """
     Interpolate NaN and -9999 nodata values within a boundary polygon.
     
@@ -128,6 +212,8 @@ def interpolate_dem_nodata(dem_data, location_polygon, max_search_distance=1000)
         dem_data: xarray DataArray with elevation data
         location_polygon: Shapely polygon defining the boundary (in EPSG:4326)
         max_search_distance: Maximum pixels to search for valid data during interpolation
+        water_polygons: Optional water-body polygons in the DEM's CRS. Every pixel under
+            each one is set to that body's flat surface level instead of interpolated.
     
     Returns:
         Updated dem_data with interpolated values inside the boundary
@@ -146,6 +232,9 @@ def interpolate_dem_nodata(dem_data, location_polygon, max_search_distance=1000)
         print(f"Converting {zero_mask.sum():,} pixels with ~0.0 elevation to NaN...")
         dem_values[zero_mask] = np.nan
     
+    if water_polygons:
+        _flatten_water_bodies(dem_values, dem_data.rio.transform(), water_polygons)
+
     nan_count_before = np.isnan(dem_values).sum()
     
     if nan_count_before > 0:
@@ -693,10 +782,39 @@ def create_hillshade(
     return hillshade_uint8
 
 
-def add_water_to_hillshade(hillshade_uint8, water_mask=None, water_color=70, gaussian_blur_sigma=0):
+def _water_shade_factor(hillshade_uint8, water_mask, strength):
+    """Per-water-pixel brightness factor (0-1) from the hillshade under the water.
+
+    With the lake flat in the DEM, the only variation in the hillshade there is cast
+    shadow (e.g. from an island), so it is measured against the lit water surface.
+    """
+    under = hillshade_uint8[water_mask].astype(np.float32)
+    if under.ndim == 2:  # RGB(A) pixels -> brightness
+        under = under[:, :3].mean(axis=1)
+    lit = float(np.percentile(under, 90)) if under.size else 0.0
+    if lit <= 0:
+        return None
+    factor = np.clip(under / lit, 0.0, 1.0)
+    return 1.0 - strength * (1.0 - factor)
+
+
+def add_water_to_hillshade(hillshade_uint8, water_mask=None, water_color=70, gaussian_blur_sigma=0,
+                           water_shadow_strength=0.0):
+    """Paint water over the hillshade.
+
+    water_shadow_strength (0-1): 0 paints a flat water color; above 0 darkens the water
+    where the hillshade under it is in shadow (1 = full hillshade darkness).
+    """
     is_rgb_water = isinstance(water_color, tuple) and len(water_color) == 3
     is_rgb_input = hillshade_uint8.ndim == 3 and hillshade_uint8.shape[2] == 3
     output_is_rgb = is_rgb_water or is_rgb_input
+
+    shade = None
+    if water_mask is not None and water_shadow_strength > 0:
+        shade = _water_shade_factor(hillshade_uint8, water_mask, water_shadow_strength)
+        if shade is not None:
+            print(f"Darkening shadowed water (strength {water_shadow_strength}); "
+                  f"{np.mean(shade < 0.95):.1%} of water pixels shaded")
 
     if not is_rgb_input and output_is_rgb:
         hillshade_uint8 = np.stack([hillshade_uint8] * 3, axis=-1)
@@ -704,9 +822,15 @@ def add_water_to_hillshade(hillshade_uint8, water_mask=None, water_color=70, gau
     if water_mask is not None:
         if output_is_rgb:
             water_val = water_color if is_rgb_water else (water_color, water_color, water_color)
+            if shade is not None:
+                water_val = np.asarray(water_val, np.float32)[None, :] * shade[:, None]
+                water_val = np.clip(np.rint(water_val), 0, 255).astype(np.uint8)
             hillshade_uint8[water_mask] = water_val
         else:
-            hillshade_uint8[water_mask] = water_color
+            if shade is not None:
+                hillshade_uint8[water_mask] = np.clip(np.rint(water_color * shade), 0, 255).astype(np.uint8)
+            else:
+                hillshade_uint8[water_mask] = water_color
 
     if gaussian_blur_sigma > 0:
         from scipy.ndimage import gaussian_filter
@@ -1259,7 +1383,8 @@ def generate_map(create_debug_grid=False,
     water_layer = WaterLayer(cache_dir=map_data.cache_dir, location_name=map_data.location_name) if map_data.include_water else None
     
     # --- DEM DATA ---
-    if map_data.use_cache_dem and map_data.cache_exists('dem'):
+    dem_from_cache = map_data.use_cache_dem and map_data.cache_exists('dem')
+    if dem_from_cache:
         print("Loading DEM from cache...")
         map_data.dem_data = map_data.load_from_cache('dem')
         # Load metadata separately or reconstruct it
@@ -1278,12 +1403,23 @@ def generate_map(create_debug_grid=False,
         if map_data.use_cache_dem:
             map_data.save_to_cache('dem', map_data.dem_data)
     
-    # Interpolate NaN values within state boundary
-    map_data.dem_data = interpolate_dem_nodata(
-        map_data.dem_data,
-        map_data.location_polygon,
-        max_search_distance=1000
-    )
+    # Interpolate NaN values within state boundary. This is slow on DEMs with
+    # large nodata areas (e.g. a lake), so the filled result is cached separately.
+    if dem_from_cache and map_data.cache_exists('dem_filled'):
+        print("Loading nodata-filled DEM from cache...")
+        map_data.dem_data = map_data.load_from_cache('dem_filled')
+    else:
+        water_polygons = None
+        if map_data.include_water and water_layer is not None:
+            water_polygons = _water_body_polygons_for_dem(water_layer, map_data)
+        map_data.dem_data = interpolate_dem_nodata(
+            map_data.dem_data,
+            map_data.location_polygon,
+            max_search_distance=1000,
+            water_polygons=water_polygons,
+        )
+        if map_data.use_cache_dem:
+            map_data.save_to_cache('dem_filled', map_data.dem_data)
     
     # Check if DEM needs downsampling
     max_pixels = 24 * 30 * 300 * 300  # 50 million pixels (adjust as needed)
@@ -1474,6 +1610,7 @@ def generate_map(create_debug_grid=False,
                 map_data.water_mask,
                 map_data.hillshade_config['water_color'],
                 map_data.hillshade_config['gaussian_blur_sigma'],
+                water_shadow_strength=map_data.hillshade_config.get('water_shadow_strength', 0.0),
             )
         else:
             if not isinstance(map_data.hillshade, Image.Image):
@@ -1640,6 +1777,14 @@ def write_print_artifacts(map_data: MapData) -> None:
     base_path = os.path.join(cache_dir, f"{location}_print_hillshade_base.png")
     route_path = os.path.join(cache_dir, f"{location}_print_route.png")
     hillshade_rgba.save(base_path)
+    # Water mask at print size, so brightness/contrast only re-tones the land.
+    water_path = os.path.join(cache_dir, f"{location}_print_water.png")
+    water_mask = getattr(map_data, "water_mask", None)
+    if map_data.include_water and water_mask is not None:
+        Image.fromarray(np.asarray(water_mask, dtype=bool).astype(np.uint8) * 255, "L").resize(
+            hillshade_rgba.size, Image.Resampling.NEAREST).save(water_path)
+    elif os.path.exists(water_path):
+        os.remove(water_path)
     route_geom = getattr(map_data, "route_geom", None)
     if route_geom is not None:
         # Redrawn at print size (not resized) so it matches route_adjust.py exactly.
@@ -1780,6 +1925,12 @@ def downsample_dem(
     return dem_downsampled
 
 DEFAULT_ROUTE_TEMPLATE = "St. George Marathon"
+# Water settings every newly created location starts with (see ensure_location_config).
+NEW_MAP_WATER_DEFAULTS = {
+    "include_water": True,
+    "water_color": [0, 105, 105],
+    "water_shadow_strength": 0.6,
+}
 
 
 def _read_polygon_json(path: str) -> list:
@@ -1881,6 +2032,9 @@ def ensure_location_config(location: str, base_dir: str, gpx: Optional[str] = No
     entry = copy.deepcopy(configs[template])
     entry["type"] = "coordinates"
     entry["coordinates"] = coordinates
+    # New maps get water on, with shadowed water, whatever the template had.
+    hc = entry.setdefault("hillshade_config", {})
+    hc.update(NEW_MAP_WATER_DEFAULTS)
     if gpx is not None:
         rc = entry.setdefault("route_config", {})
         rc["gpx_path"] = gpx

@@ -29,7 +29,7 @@ from PIL import Image
 
 from config_io import CONFIG_PATH, load_configs, save_configs
 from gb_paths import DEFAULT_BASE_DIR, maps_root
-from hillshade_adjust import (_load_base_and_route, apply_adjustments,
+from hillshade_adjust import (_compose, _load_base_and_route,
                               compose_print_hillshade, load_adjustment_settings)
 from route_overlay import (RouteGeometry, default_line_width, default_marker_radius,
                            print_scale, read_print_meta, render_route_layer, write_print_route)
@@ -107,9 +107,10 @@ def run_editor(location: str, cache_dir: Path, preview_max: int) -> None:
     pscale = print_scale(meta)  # print px per canvas px
     print_w, print_h = meta["hillshade_size"]
 
-    base, _ = _load_base_and_route(cache_dir, location)
+    base, _, water = _load_base_and_route(cache_dir, location)
     adj = load_adjustment_settings(cache_dir / f"{location}_hillshade_adjust.json")
-    base = apply_adjustments(base, float(adj.get("brightness", 1.0)), float(adj.get("contrast", 1.0)))
+    # Same terrain as the final print: land re-toned, water kept at its own color.
+    base = _compose(base, None, float(adj.get("brightness", 1.0)), float(adj.get("contrast", 1.0)), water)
 
     app = QApplication.instance() or QApplication(sys.argv)
     dpr = app.primaryScreen().devicePixelRatio()  # 2.0 on Retina
