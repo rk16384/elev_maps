@@ -30,6 +30,7 @@ from PIL import Image
 from scipy.ndimage import gaussian_filter, map_coordinates
 from shapely.geometry import Polygon, mapping, shape
 
+import circle_area
 from dem_raster_utils import fill_invalid_nearest
 from extract_dem_data import extract_dem_from_geojson, extract_dem_mosaic_from_geojson
 
@@ -1485,6 +1486,12 @@ Example:
         help="Run non-interactively and immediately save settings + render output.",
     )
     parser.add_argument(
+        "--allow-dem-gaps",
+        action="store_true",
+        help="When fetching a new DEM, save it even if some tiles failed to download "
+             "(their area is left as nodata). Default: stop so a rerun can fill them.",
+    )
+    parser.add_argument(
         "--export-stl",
         action="store_true",
         help="Also export the generated terrain mesh as STL during save/render.",
@@ -1608,6 +1615,9 @@ Example:
     with open(polygon_file, "r") as f:
         geojson_data = json.load(f)
     polygon_coords = load_polygon_from_geojson(polygon_file)
+    if args.method != "radius" and circle_area.read_circle(geojson_data):
+        print("polygon.json is a circle from the polygon picker: using radius method")
+        args.method = "radius"
     if args.method == "radius":
         polygon_coords = load_radius_from_geojson(polygon_coords)
     print(f"Loaded polygon with {len(polygon_coords)} vertices")
@@ -1631,6 +1641,7 @@ Example:
             polygon_coords,
             resolutions=[1, 3, 10],  # Prioritize highest resolution
             max_dimension=None,
+            allow_gaps=args.allow_dem_gaps,
         )
         if result is None:
             print("Error: Failed to extract DEM data.")

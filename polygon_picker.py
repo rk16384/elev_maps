@@ -15,13 +15,15 @@ In the browser:
                    Drag the center handle to move it and the corner handle to resize.
         Polygon    click to add points; click the first point, double-click or press
                    Enter to close. Backspace removes the last point. Drag points to edit.
-        Circle     sketch only (not saved): press and drag from a center. Use it to
-                   decide where to put the polygon.
+        Circle     press at the center and drag out to the radius. Drag inside it or the
+                   center handle to move it, drag the east handle to change the radius.
     - Type a folder name, pick Mountain or Map, and press Save.
 
 The file goes to <base>/gradientbounds/mountains/<name>/polygon.json or
 <base>/gradientbounds/maps/<name>/polygon.json, as a FeatureCollection with one
-Polygon feature (the same format geojson.io exports).
+Polygon feature (the same format geojson.io exports). A circle is saved as its center
+followed by a point on the circle due east (see circle_area.py), which is what
+`python interactive_mesh.py <name> radius` reads; reopening it shows the circle again.
 
 With a name, the picker opens on that location's current area: its polygon.json, or
 for a map without one, the coordinates in location_configs.json. A map's GPX route
@@ -42,13 +44,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import circle_area
 import config_io
 import gb_paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 
 
-def build_feature_collection(ring: list[list[float]]) -> dict:
+def build_feature_collection(ring: list[list[float]], properties: dict | None = None) -> dict:
     """GeoJSON FeatureCollection matching the geojson.io export format."""
     ring = [[float(lon), float(lat)] for lon, lat in ring]
     if ring[0] != ring[-1]:
@@ -58,7 +61,7 @@ def build_feature_collection(ring: list[list[float]]) -> dict:
         "features": [
             {
                 "type": "Feature",
-                "properties": {},
+                "properties": properties or {},
                 "geometry": {"coordinates": [ring], "type": "Polygon"},
             }
         ],
@@ -79,6 +82,17 @@ def validate_ring(ring) -> str | None:
         lon, lat = pt
         if not (-180 <= lon <= 180 and -90 <= lat <= 90):
             return f"Coordinate out of range: {pt}"
+    return None
+
+
+def validate_circle(circle) -> str | None:
+    if not isinstance(circle, dict):
+        return "Bad circle."
+    c, r = circle.get("center"), circle.get("radius_m")
+    if not (isinstance(c, list) and len(c) == 2 and -180 <= c[0] <= 180 and -85 <= c[1] <= 85):
+        return "Bad circle center."
+    if not (isinstance(r, (int, float)) and 1 <= r <= 500_000):
+        return "Circle radius must be between 1 m and 500 km."
     return None
 
 
@@ -117,11 +131,15 @@ def load_initial(name: str, kind: str | None, base: str | None) -> dict:
             kind = "mountain"
         else:
             kind = "map"
-    init = {"name": name, "kind": kind, "ring": None, "source": None, "route": None}
+    init = {"name": name, "kind": kind, "ring": None, "circle": None, "source": None, "route": None}
 
     poly_path = target_dir(kind, name, base) / "polygon.json"
     if poly_path.exists():
-        init["ring"] = _read_ring_lonlat(poly_path)
+        circle = circle_area.read_circle(json.loads(poly_path.read_text()))
+        if circle:
+            init["circle"] = {"center": circle[0], "radius_m": circle[1]}
+        else:
+            init["ring"] = _read_ring_lonlat(poly_path)
         init["source"] = str(poly_path)
     elif kind == "map" and entry and entry.get("coordinates"):
         init["ring"] = [[lon, lat] for lat, lon in entry["coordinates"]]
@@ -224,8 +242,18 @@ def make_handler(base: str | None, stop_event: threading.Event, initial: dict | 
                     "polygon_exists": poly_path.exists(),
                 })
 
-            ring = data.get("ring")
-            err = validate_ring(ring)
+            circle = data.get("circle")
+            if circle is not None:
+                err = validate_circle(circle)
+                if not err:
+                    r_m = float(circle["radius_m"])
+                    ring = circle_area.circle_ring(circle["center"], r_m)
+                    props = {"shape": "circle", "radius_m": round(r_m, 1)}
+                    outline = circle_area.circle_outline(circle["center"], r_m)
+            else:
+                ring = data.get("ring")
+                err = validate_ring(ring)
+                props, outline = None, None
             if err:
                 return self._json(400, {"ok": False, "error": err})
             if poly_path.exists() and not data.get("overwrite"):
@@ -235,13 +263,17 @@ def make_handler(base: str | None, stop_event: threading.Event, initial: dict | 
                 })
 
             folder.mkdir(parents=True, exist_ok=True)
-            fc = build_feature_collection(ring)
+            fc = build_feature_collection(ring, props)
             poly_path.write_text(json.dumps(fc, indent=2))
-            print(f"Saved {poly_path}  ({len(fc['features'][0]['geometry']['coordinates'][0]) - 1} points)")
+            if props:
+                print(f"Saved {poly_path}  (circle, radius {props['radius_m'] / 1000:.2f} km)")
+            else:
+                print(f"Saved {poly_path}  ({len(fc['features'][0]['geometry']['coordinates'][0]) - 1} points)")
             config_updated = False
             if kind == "map":
                 try:
-                    config_updated = update_config_coordinates(name, fc["features"][0]["geometry"]["coordinates"][0])
+                    config_updated = update_config_coordinates(
+                        name, outline or fc["features"][0]["geometry"]["coordinates"][0])
                 except Exception as e:  # polygon.json is saved either way
                     print(f"Could not update location_configs.json: {e}")
                 if config_updated:
@@ -266,7 +298,7 @@ def main():
     initial = None
     if args.name:
         initial = load_initial(args.name, args.kind, args.base_dir)
-        if initial["ring"]:
+        if initial["ring"] or initial["circle"]:
             print(f"Loaded {initial['kind']} '{args.name}' from {initial['source']}")
         else:
             print(f"No saved area for '{args.name}'; draw one and Save.")
@@ -378,7 +410,6 @@ PAGE = r"""<!DOCTYPE html>
       <div class="hint" id="modeHint"></div>
       <div class="row" style="margin-top:8px">
         <button class="btn" id="clearShape">Clear shape</button>
-        <button class="btn" id="clearSketch">Clear circles</button>
       </div>
       <div class="hint" id="stats"></div>
     </div>
@@ -451,8 +482,8 @@ let shapeLayer = null;      // L.polygon of the final shape
 let rect = null;            // {s,w,n,e} for rectangle mode
 let polyPts = [];           // [L.LatLng] for polygon mode
 let polyClosed = false;
+let circ = null;            // {c: L.LatLng center, r: radius in metres} for circle mode
 let handles = L.layerGroup().addTo(map);
-let sketches = L.layerGroup().addTo(map);
 let dragState = null;
 const SHAPE_STYLE = { color: '#e8590c', weight: 2.5, fillOpacity: 0.12, className: 'shape', bubblingMouseEvents: false };
 const LINE_STYLE = { color: '#e8590c', weight: 2.5, dashArray: '6 4', interactive: false };
@@ -461,7 +492,7 @@ const $ = id => document.getElementById(id);
 const HINTS = {
   rect: 'Drag on the map to draw. Drag inside it to move, drag any ■ corner to resize. Ratio is in ground distance.',
   poly: 'Click to add points. Click the first point, double-click or Enter to close. Backspace undoes. Drag points to edit, drag inside to move. Clear shape to start over.',
-  circle: 'Sketch only (not saved). Press and drag from the center.',
+  circle: 'Press at the center and drag out to the radius. Drag inside it to move, drag the ■ east handle to resize. Saved as center + a point due east.',
 };
 
 function segment(id, attr, cb) {
@@ -492,6 +523,17 @@ setMode('rect');
 const WGS_A = 6378137, WGS_E2 = 6.69437999014e-3, RAD = Math.PI / 180;
 const mLat = lat => { const s = Math.sin(lat * RAD); return RAD * WGS_A * (1 - WGS_E2) / Math.pow(1 - WGS_E2 * s * s, 1.5); };
 const mLon = lat => { const s = Math.sin(lat * RAD); return RAD * WGS_A * Math.cos(lat * RAD) / Math.sqrt(1 - WGS_E2 * s * s); };
+
+// Circle distances use the same flat factor as interactive_mesh.load_radius_from_geojson
+// (and circle_area.py), so the radius saved here reads back identically there.
+const M_PER_DEG = 111320;
+const cLon = lat => M_PER_DEG * Math.cos(lat * RAD);
+const eastOf = (c, r) => L.latLng(c.lat, c.lng + r / cLon(c.lat));
+const radiusTo = (c, p) => Math.hypot((p.lng - c.lng) * cLon(c.lat), (p.lat - c.lat) * M_PER_DEG);
+
+// current shape, to restore if a new drag is too small to count
+const snapshot = () => ({ rect, polyPts, polyClosed, circ });
+function restore(s) { ({ rect, polyPts, polyClosed, circ } = s); }
 
 function ratioValue() {
   const v = $('ratio').value;
@@ -547,6 +589,12 @@ function ringLonLat() {
   return pts;
 }
 
+function circleStats() {
+  const r = circ.r / 1000;
+  return `Circle radius ${r.toFixed(2)} km (${(r / 1.609).toFixed(2)} mi) · ` +
+         `diameter ${(2 * r).toFixed(1)} km · area ${(Math.PI * r * r).toFixed(1)} km²`;
+}
+
 function areaStats(ring) {
   if (!ring) return '';
   const lats = ring.map(p => p[1]), lons = ring.map(p => p[0]);
@@ -582,6 +630,14 @@ function redraw() {
         .on('drag', e => { rect = rectFrom(anchor, e.target.getLatLng()); shapeLayer.setLatLngs(rectRing(rect)); updateStatus(); })
         .on('dragend', redraw);
     });
+  } else if (circ) {
+    shapeLayer = L.circle(circ.c, { ...SHAPE_STYLE, radius: circ.r }).addTo(map);
+    const edge = L.marker(eastOf(circ.c, circ.r), { icon: icon('handle'), draggable: true }).addTo(handles)
+      .on('drag', e => { circ.r = radiusTo(circ.c, e.target.getLatLng()); shapeLayer.setRadius(circ.r); updateStatus(); })
+      .on('dragend', redraw);   // snaps the handle back to due east
+    L.marker(circ.c, { icon: icon('handle move'), draggable: true }).addTo(handles)
+      .on('drag', e => { circ.c = e.target.getLatLng(); shapeLayer.setLatLng(circ.c); edge.setLatLng(eastOf(circ.c, circ.r)); updateStatus(); })
+      .on('dragend', redraw);
   } else if (polyPts.length) {
     if (polyClosed) {
       shapeLayer = L.polygon(polyPts, SHAPE_STYLE).addTo(map);
@@ -600,6 +656,13 @@ function redraw() {
 // Drag the whole shape. Offsets are kept in ground metres so the size doesn't change
 // when it moves north or south.
 function startMove(e) {
+  if (circ) {
+    dragState = { type: 'cmove', start: e.latlng, c0: circ.c };
+    handles.clearLayers();
+    map.dragging.disable();
+    L.DomEvent.preventDefault(e.originalEvent);
+    return;
+  }
   const pts = rect ? rectRing(rect).map(([lat, lon]) => L.latLng(lat, lon)) : polyPts;
   const b = L.latLngBounds(pts), c = b.getCenter();
   const offs = pts.map(p => [(p.lng - c.lng) * mLon(c.lat), (p.lat - c.lat) * mLat(c.lat)]);
@@ -610,14 +673,16 @@ function startMove(e) {
 }
 
 function startCircle(ll) {
-  const c = L.circle(ll, { radius: 1, color: '#2b8a3e', weight: 2, dashArray: '6 6', fillOpacity: 0.05, interactive: false }).addTo(sketches);
-  dragState = { type: 'circle', circle: c, center: ll };
+  dragState = { type: 'circle', prev: snapshot() };
+  rect = null; polyPts = []; polyClosed = false;
+  circ = { c: ll, r: 0 };
+  redraw();
   map.dragging.disable();
 }
 
 function closePoly() { polyClosed = true; redraw(); }
 
-function clearShape() { rect = null; polyPts = []; polyClosed = false; redraw(); }
+function clearShape() { rect = null; polyPts = []; polyClosed = false; circ = null; redraw(); }
 
 function onShapeTarget(ev) {
   return ev.target instanceof Element && ev.target.closest('path.shape');
@@ -626,9 +691,9 @@ map.on('mousedown', e => {
   if (spaceDown || e.originalEvent.button !== 0) return;
   // presses on a corner/vertex handle belong to the handle's own drag
   if (e.originalEvent.target instanceof Element && e.originalEvent.target.closest('.leaflet-marker-icon')) return;
-  if (mode !== 'circle' && shapeLayer && onShapeTarget(e.originalEvent) && (rect || polyClosed)) return startMove(e);
+  if (shapeLayer && onShapeTarget(e.originalEvent) && (rect || polyClosed || circ)) return startMove(e);
   if (mode === 'rect') {
-    dragState = { type: 'rect', anchor: e.latlng, prev: rect, prevPts: polyPts, prevClosed: polyClosed };
+    dragState = { type: 'rect', anchor: e.latlng, prev: snapshot() };
     map.dragging.disable();
   } else if (mode === 'circle') {
     startCircle(e.latlng);
@@ -643,14 +708,17 @@ document.addEventListener('mousemove', ev => {
   if (!dragState) return;
   const ll = map.mouseEventToLatLng(ev);
   if (dragState.type === 'rect') {
-    polyPts = []; polyClosed = false;
+    polyPts = []; polyClosed = false; circ = null;
     rect = rectFrom(dragState.anchor, ll);
     if (!shapeLayer || !(shapeLayer instanceof L.Polygon)) redraw();
     handles.clearLayers(); shapeLayer.setLatLngs(rectRing(rect)); updateStatus();
   } else if (dragState.type === 'circle') {
-    const r = map.distance(dragState.center, ll);
-    dragState.circle.setRadius(r);
-    $('stats').textContent = `Circle radius ${(r/1000).toFixed(2)} km (${(r/1609).toFixed(2)} mi)`;
+    circ.r = radiusTo(circ.c, ll);
+    shapeLayer.setRadius(circ.r); handles.clearLayers(); updateStatus();
+  } else if (dragState.type === 'cmove') {
+    const d = dragState;
+    circ.c = L.latLng(d.c0.lat + ll.lat - d.start.lat, d.c0.lng + ll.lng - d.start.lng);
+    shapeLayer.setLatLng(circ.c); updateStatus();
   } else if (dragState.type === 'move') {
     const d = dragState;
     const c = L.latLng(d.c.lat + ll.lat - d.start.lat, d.c.lng + ll.lng - d.start.lng);
@@ -669,11 +737,13 @@ document.addEventListener('mouseup', () => {
   if (!dragState) return;
   if (dragState.type === 'rect') {
     const px = rect && map.latLngToContainerPoint([rect.n, rect.e]).distanceTo(map.latLngToContainerPoint([rect.s, rect.w]));
-    if (!rect || px < 8) { rect = dragState.prev; polyPts = dragState.prevPts; polyClosed = dragState.prevClosed; }
+    if (!rect || px < 8) restore(dragState.prev);
     redraw();
-  } else if (dragState.type === 'circle' && dragState.circle.getRadius() < 5) {
-    sketches.removeLayer(dragState.circle);
-  } else if (dragState.type === 'move') {
+  } else if (dragState.type === 'circle') {
+    const px = map.latLngToContainerPoint(circ.c).distanceTo(map.latLngToContainerPoint(eastOf(circ.c, circ.r)));
+    if (px < 8) restore(dragState.prev);
+    redraw();
+  } else if (dragState.type === 'move' || dragState.type === 'cmove') {
     redraw();
   }
   dragState = null;
@@ -681,7 +751,7 @@ document.addEventListener('mouseup', () => {
 });
 map.on('click', e => {
   if (mode !== 'poly' || spaceDown) return;
-  if (rect || polyClosed) { msg('Press "Clear shape" to start a new polygon.', 'err'); return; }
+  if (rect || polyClosed || circ) { msg('Press "Clear shape" to start a new polygon.', 'err'); return; }
   polyPts.push(e.latlng); redraw();
 });
 map.on('dblclick', () => {
@@ -699,7 +769,6 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { if (mode === 'poly' && !polyClosed) clearShape(); }
 });
 $('clearShape').onclick = clearShape;
-$('clearSketch').onclick = () => sketches.clearLayers();
 
 // ---------- search ----------
 async function search() {
@@ -743,17 +812,31 @@ $('name').oninput = checkPath;
 
 function updateStatus() {
   const ring = ringLonLat();
-  if (mode !== 'circle' || ring) $('stats').textContent = areaStats(ring);
-  $('save').disabled = !(ring && $('name').value.trim());
+  $('stats').textContent = circ ? circleStats() : areaStats(ring);
+  $('save').disabled = !((ring || circ) && $('name').value.trim());
+}
+
+// What /save gets: a circle as center + radius (the server writes center + east point),
+// anything else as its ring.
+function shapeBody() {
+  if (circ) return { circle: { center: [circ.c.lng, circ.c.lat], radius_m: circ.r } };
+  const ring = ringLonLat();
+  return ring ? { ring } : null;
+}
+
+// Same layout circle_area.circle_ring writes: center, due east, due north, center.
+function circleRingLonLat() {
+  const { c, r } = circ;
+  return [[c.lng, c.lat], [eastOf(c, r).lng, c.lat], [c.lng, c.lat + r / M_PER_DEG], [c.lng, c.lat]];
 }
 
 $('save').onclick = async () => {
-  const ring = ringLonLat(); const name = $('name').value.trim();
-  if (!ring || !name) return;
-  let [status, j] = await post('/save', { kind, name, ring });
+  const shape = shapeBody(); const name = $('name').value.trim();
+  if (!shape || !name) return;
+  let [status, j] = await post('/save', { kind, name, ...shape });
   if (status === 409 && j.exists) {
     if (!confirm(j.error + '\n\nOverwrite it?')) { msg('Not saved.', 'err'); return; }
-    [status, j] = await post('/save', { kind, name, ring, overwrite: true });
+    [status, j] = await post('/save', { kind, name, ...shape, overwrite: true });
   }
   if (j.ok) {
     msg('Saved ' + j.path + (j.config_updated ? ' and updated location_configs.json' : ''), 'ok');
@@ -762,8 +845,9 @@ $('save').onclick = async () => {
 };
 
 $('copy').onclick = async () => {
-  const ring = ringLonLat(); if (!ring) { msg('Draw a shape first.', 'err'); return; }
-  const fc = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { coordinates: [ring], type: 'Polygon' } }] };
+  const ring = circ ? circleRingLonLat() : ringLonLat(); if (!ring) { msg('Draw a shape first.', 'err'); return; }
+  const props = circ ? { shape: 'circle', radius_m: Math.round(circ.r * 10) / 10 } : {};
+  const fc = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: props, geometry: { coordinates: [ring], type: 'Polygon' } }] };
   await navigator.clipboard.writeText(JSON.stringify(fc, null, 2));
   msg('GeoJSON copied to clipboard.', 'ok');
 };
@@ -800,7 +884,14 @@ fetch('/initial').then(r => r.json()).then(init => {
     L.polyline(init.route, { color: '#1c7ed6', weight: 3, opacity: 0.9, interactive: false }).addTo(map);
     init.route.forEach(p => bounds.extend(p));
   }
-  if (init.ring && init.ring.length >= 3) {
+  if (init.circle) {
+    const [lon, lat] = init.circle.center;
+    circ = { c: L.latLng(lat, lon), r: init.circle.radius_m };
+    setSeg('modes', 'mode', 'circle'); setMode('circle');
+    redraw();
+    bounds.extend(shapeLayer.getBounds());
+    msg('Loaded ' + init.name + ' (circle) from ' + init.source + '. Edit it and Save to overwrite.', 'ok');
+  } else if (init.ring && init.ring.length >= 3) {
     let pts = init.ring.map(([lon, lat]) => L.latLng(lat, lon));
     if (pts.length > 1 && pts[0].equals(pts.at(-1))) pts = pts.slice(0, -1);
     const lats = [...new Set(pts.map(p => p.lat.toFixed(7)))], lons = [...new Set(pts.map(p => p.lng.toFixed(7)))];

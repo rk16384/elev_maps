@@ -237,7 +237,8 @@ def extract_dem_from_geojson(geojson_data: dict, output_path: str, polygon_coord
 
 def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None, 
                        min_tile_size: float = 0.01, use_cache: bool = True,
-                       max_dimension: int = 4000):
+                       max_dimension: int = 4000, allow_gaps: bool = False,
+                       gap_retry_rounds: int = 2):
     """
     Extract DEM using adaptive tiling/mosaicking approach.
     
@@ -256,6 +257,11 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
         max_dimension: Maximum dimension (width or height) for final output.
                        If the merged DEM exceeds this, it will be downsampled.
                        Set to None to disable downsampling. Default: 4000 pixels.
+        allow_gaps: Save the DEM even if some tiles could not be fetched (their area
+                    is nodata). By default nothing is saved: the fetched tiles stay
+                    in tile_cache, so a rerun only requests the missing ones.
+        gap_retry_rounds: Extra passes over failed tiles, with a growing pause
+                          between them, before giving up.
         
     Returns:
         Path to the saved file, or None if failed
@@ -281,6 +287,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
         cache_dir.mkdir(exist_ok=True)
     
     processed_tiles = []
+    failed_tiles = []  # (idx, tile_id) of minimum-size tiles no resolution could fetch
     max_tile_pixels = 16_000_000
     max_fetch_retries = 3
     retryable_status_codes = {429, 500, 502, 503, 504}
@@ -529,6 +536,7 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
         # All resolutions failed
         if is_min_size:
             print(f"{indent}  Tile at minimum size, skipping.")
+            failed_tiles.append((idx, tile_id))
         else:
             print(f"{indent}  All resolutions failed, subdividing as last resort...")
             return _subdivide_tile(idx, tile_id, depth)
@@ -563,7 +571,32 @@ def extract_dem_mosaic(polygon, output_path: str, resolutions: list = None,
     print("-" * 40)
     
     processed_tiles = _process_tile((0, 0, total_cols, total_rows), "1", depth=0)
-    
+
+    # Failures are often transient (3DEP timeouts, 5xx): go back for the missing tiles.
+    for round_no in range(1, gap_retry_rounds + 1):
+        if not failed_tiles:
+            break
+        pending = list(failed_tiles)
+        failed_tiles.clear()
+        wait = 30 * round_no
+        print(f"\n{len(pending)} tile(s) failed; retrying them in {wait}s "
+              f"(round {round_no}/{gap_retry_rounds})...")
+        time.sleep(wait)
+        for idx, tile_id in pending:
+            processed_tiles.extend(_process_tile(idx, tile_id, depth=1))
+
+    if failed_tiles:
+        print(f"\nWARNING: {len(failed_tiles)} tile(s) could not be fetched; "
+              f"the DEM would have holes there:")
+        for idx, tile_id in failed_tiles:
+            w, s_, e, n = _idx_to_bounds(*idx)
+            print(f"  tile {tile_id}: lon {w:.5f}..{e:.5f}, lat {s_:.5f}..{n:.5f}")
+        if not allow_gaps:
+            print("Not saving a DEM with holes. Fetched tiles are cached in "
+                  f"{cache_dir}; run again to retry only the missing ones "
+                  "(or pass allow_gaps=True to save it anyway).")
+            return None
+
     if not processed_tiles:
         print("\nFailed to fetch any DEM tiles.")
         return None
@@ -739,7 +772,8 @@ def _downsample_dem(dem_data, new_width: int, new_height: int):
 def extract_dem_mosaic_from_geojson(geojson_data: dict, output_path: str, 
                                     polygon_coords: list = None,
                                     resolutions: list = None,
-                                    max_dimension: int = 4000):
+                                    max_dimension: int = 4000,
+                                    allow_gaps: bool = False):
     """
     Extract DEM using mosaic approach from a GeoJSON FeatureCollection.
     
@@ -776,7 +810,7 @@ def extract_dem_mosaic_from_geojson(geojson_data: dict, output_path: str,
     print()
     
     result = extract_dem_mosaic(polygon, output_path, resolutions=resolutions, 
-                                max_dimension=max_dimension)
+                                max_dimension=max_dimension, allow_gaps=allow_gaps)
     
     if result:
         print("\n" + "=" * 60)

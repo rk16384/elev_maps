@@ -13,6 +13,7 @@ import geopandas as gpd
 from typing import Optional, Tuple
 from map_data import MapData
 from route_overlay import RouteGeometry, load_gpx_track, render_route_layer
+import circle_area
 from config_io import CONFIG_PATH, dumps_config
 import xarray
 from affine import Affine
@@ -1941,6 +1942,9 @@ def _read_polygon_json(path: str) -> list:
     """Return the outer ring of a GeoJSON polygon file as ``[lat, lon]`` pairs."""
     with open(path) as f:
         gj = json.load(f)
+    circle = circle_area.read_circle(gj)  # polygon picker circle: center + east point
+    if circle:
+        return [[round(lat, 6), round(lon, 6)] for lon, lat in circle_area.circle_outline(*circle)]
     if gj.get("type") == "FeatureCollection":
         gj = gj["features"][0]
     if gj.get("type") == "Feature":

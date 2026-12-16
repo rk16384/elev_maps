@@ -216,6 +216,36 @@ def resolve_shadow_strength(defaults: dict[str, Any], location_settings: dict[st
     return float(value)
 
 
+def resolve_title_text(
+    settings_path: Path,
+    location: str,
+    cli_title: str | None,
+    cli_subtitle: str | None,
+) -> tuple[str, str]:
+    """Title/subtitle: CLI args win and are saved; otherwise reuse the saved text.
+
+    Pass --subtitle "" to clear a saved subtitle.
+    """
+    settings = load_location_settings(settings_path)
+    changed = False
+    if cli_title is not None and settings.get("title") != cli_title:
+        settings["title"] = cli_title
+        changed = True
+    if cli_subtitle is not None and settings.get("subtitle") != cli_subtitle:
+        settings["subtitle"] = cli_subtitle
+        changed = True
+    if changed:
+        with open(settings_path, "w") as f:
+            json.dump(settings, f, indent=2)
+            f.write("\n")
+        print(f"Saved title/subtitle to {settings_path.name}")
+
+    title = settings.get("title") or location
+    subtitle = settings.get("subtitle", "")
+    print(f"Title: {title!r}   Subtitle: {subtitle!r}")
+    return title, subtitle
+
+
 def save_shadow_strength(settings_path: Path, value: float) -> None:
     settings = load_location_settings(settings_path)
     settings["shadow_strength"] = round(float(value), 3)
@@ -819,8 +849,8 @@ def main() -> int:
         default=str(DEFAULT_BASE_DIR),
         help=f"Base directory for cache/output (default: {DEFAULT_BASE_DIR})",
     )
-    parser.add_argument("--title", help="Main title text (line 1).")
-    parser.add_argument("--subtitle", help="Subtitle text (line 2).")
+    parser.add_argument("--title", help="Main title text (line 1). Saved for next time.")
+    parser.add_argument("--subtitle", help="Subtitle text (line 2). Saved for next time; pass \"\" to clear.")
     parser.add_argument(
         "--sizes",
         help="Comma-separated subset of sizes (e.g. 20x30,24x32). Default: all.",
@@ -849,8 +879,7 @@ def main() -> int:
         print(f"Error: {exc}")
         return 1
     
-    title = args.title if args.title else args.location
-    subtitle = args.subtitle if args.subtitle else ""
+    title, subtitle = resolve_title_text(settings_path, args.location, args.title, args.subtitle)
     
     if args.auto_accept:
         return run_batch(
