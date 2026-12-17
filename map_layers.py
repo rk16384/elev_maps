@@ -985,10 +985,18 @@ class WaterLayer(BaseLayer):
         """Load water features from GeoJSON cache file."""
         return gpd.read_file(filepath)
 
-    def create_water_mask(self, water_features: gpd.GeoDataFrame, dem_data: xarray.DataArray) -> np.ndarray:
-        """Create a binary water mask from water features."""
+    def create_water_mask(self, water_features: gpd.GeoDataFrame, dem_data: xarray.DataArray,
+                          water_mask_config: Optional[dict] = None) -> np.ndarray:
+        """Create a binary water mask from water features.
+
+        ``water_mask_config`` (location config key of the same name):
+          - ``river_line_buffer_m``: half-width for perennial river *lines* (default 100)
+          - ``stream_line_buffer_m``: half-width for other stream lines (default 50)
+        River *area* polygons are never buffered: they already trace the banks.
+        """
         if water_features is None or water_features.empty:
             return None
+        water_mask_config = water_mask_config or {}
 
         # Ensure the water features are in the same CRS as the DEM
         water_features = water_features.to_crs(dem_data.rio.crs)
@@ -999,13 +1007,16 @@ class WaterLayer(BaseLayer):
         # Convert coastlines to polygons
         water_features = self._convert_coastline_to_polygon(water_features, bbox)
         
-        # Handle rivers/streams with buffering
+        # Give river/stream centerlines a width. Only lines: StreamRiver area polygons
+        # already trace the real banks, and buffering them widened rivers by 2x the buffer.
         if 'FTYPE' in water_features.columns:
-            flowlines = water_features[water_features['FTYPE'] == 'StreamRiver']
+            is_line = water_features.geom_type.isin(['LineString', 'MultiLineString'])
+            flowlines = water_features[(water_features['FTYPE'] == 'StreamRiver') & is_line]
             if not flowlines.empty:
-                # Use larger buffer for major rivers based on FCODE
-                perennial_mask = flowlines['FCODE'].astype(str) == '46006'
-                buffer_sizes = np.where(perennial_mask, 100, 50)  # 100m for perennial, 50m for others
+                river_m = float(water_mask_config.get('river_line_buffer_m', 100))
+                stream_m = float(water_mask_config.get('stream_line_buffer_m', 50))
+                perennial_mask = flowlines['FCODE'].astype(str).str.startswith('46006')
+                buffer_sizes = np.where(perennial_mask, river_m, stream_m)
                 flowlines_buffered = flowlines.geometry.buffer(buffer_sizes)
                 water_features.loc[flowlines.index, 'geometry'] = flowlines_buffered
 
@@ -1113,7 +1124,8 @@ class WaterLayer(BaseLayer):
     def get_water_features(self, polygon_geom: Polygon,
                            use_cache: bool = True, min_area_km2: Optional[float] = None,
                            state_polygon: Optional[Polygon] = None,
-                           water_filter_config: Optional[dict] = None) -> Optional[gpd.GeoDataFrame]:
+                           water_filter_config: Optional[dict] = None,
+                           water_mask_config: Optional[dict] = None) -> Optional[gpd.GeoDataFrame]:
         """Fetch (or load cached) water features, filtered/clipped like get_water_mask uses them."""
         # If no minimum area is specified, calculate a reasonable default
         # based on the total size of the map area to avoid fetching tiny features.
@@ -1150,12 +1162,40 @@ class WaterLayer(BaseLayer):
             water_features = water_features.clip(state_polygon)
             print(f"Water features after clipping to state boundary: {len(water_features)}")
 
+        if (water_mask_config or {}).get('prefer_large_scale') and not water_features.empty:
+            water_features = self._prefer_large_scale(water_features)
+
         return water_features
+
+    @staticmethod
+    def _prefer_large_scale(water_features: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+        """Drop small-scale (medium resolution) NHD polygons that a large-scale polygon overlaps.
+
+        NHD returns both versions of most rivers and lakes. The small-scale outline is
+        coarse and often sits off the banks, so unioning the two makes water too wide.
+        Small-scale features with no large-scale counterpart are kept.
+        """
+        res = water_features.get('RESOLUTION')
+        if res is None:
+            return water_features
+        res = res.astype(str)
+        is_poly = water_features.geom_type.isin(['Polygon', 'MultiPolygon'])
+        small = is_poly & res.isin(['Medium', '1'])
+        large = is_poly & ~res.isin(['Medium', '1', 'None', 'nan'])
+        if not small.any() or not large.any():
+            return water_features
+        large_geoms = water_features[large]
+        hits = large_geoms.sindex.query(water_features[small].geometry, predicate='intersects')
+        drop_idx = water_features[small].index[np.unique(hits[0])]
+        if len(drop_idx):
+            print(f"Preferring large-scale NHD water: dropped {len(drop_idx)} overlapping small-scale polygons")
+        return water_features.drop(index=drop_idx)
 
     def get_water_mask(self, polygon_geom: Polygon, dem_data: xarray.DataArray,
                       use_cache: bool = True, min_area_km2: Optional[float] = None,
                       state_polygon: Optional[Polygon] = None, 
-                      water_filter_config: Optional[dict] = None) -> np.ndarray:
+                      water_filter_config: Optional[dict] = None,
+                      water_mask_config: Optional[dict] = None) -> np.ndarray:
         """
         Main method to get water mask with configurable filtering.
 
@@ -1165,8 +1205,9 @@ class WaterLayer(BaseLayer):
         water_features = self.get_water_features(polygon_geom, use_cache=use_cache,
                                                  min_area_km2=min_area_km2,
                                                  state_polygon=state_polygon,
-                                                 water_filter_config=water_filter_config)
-        return self.create_water_mask(water_features, dem_data)
+                                                 water_filter_config=water_filter_config,
+                                                 water_mask_config=water_mask_config)
+        return self.create_water_mask(water_features, dem_data, water_mask_config=water_mask_config)
 
 class StateBoundaryLayer(BaseLayer):
     def __init__(self, cache_dir: str, location_name: str = "unnamed"):

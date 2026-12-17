@@ -105,6 +105,55 @@ def build_terrain_mesh(heightmap: np.ndarray, config: dict) -> bpy.types.Object:
     return obj
 
 
+def build_shadow_caster(heightmap: np.ndarray, mask: np.ndarray, config: dict):
+    """A copy of only the masked cells (buildings) that casts shadows but is never seen.
+
+    Every quad touching a masked cell is kept, so walls (roof edge down to the ground)
+    cast too. It sits a hair below the visible mesh so roofs don't shadow themselves.
+    """
+    h, w = heightmap.shape
+    plane_width = 10.0
+    plane_height = plane_width * (h / w)
+    z_scale = plane_width * config.get("z_scale", 0.20)
+
+    m = mask.astype(bool)
+    quad = m[:-1, :-1] | m[1:, :-1] | m[:-1, 1:] | m[1:, 1:]
+    qr, qc = np.nonzero(quad)
+    if qr.size == 0:
+        return None
+    tl = qr * w + qc
+    faces = np.stack([tl, tl + w, tl + w + 1, tl + 1], axis=1)
+    used, inverse = np.unique(faces.ravel(), return_inverse=True)
+    faces = inverse.reshape(-1, 4)
+    rows, cols = used // w, used % w
+    xs = -plane_width / 2 + cols * (plane_width / (w - 1))
+    ys = plane_height / 2 - rows * (plane_height / (h - 1))
+    zs = heightmap.ravel()[used] * z_scale - 1e-4 * plane_width
+    verts = np.column_stack([xs, ys, zs]).astype(np.float32)
+
+    mesh = bpy.data.meshes.new("shadow_caster")
+    mesh.vertices.add(len(verts))
+    mesh.vertices.foreach_set("co", verts.ravel())
+    mesh.loops.add(len(faces) * 4)
+    mesh.loops.foreach_set("vertex_index", faces.ravel().astype(np.int32))
+    mesh.polygons.add(len(faces))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 4, 4, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_total", np.full(len(faces), 4, dtype=np.int32))
+    mesh.update()
+    mesh.validate()
+
+    obj = bpy.data.objects.new("ShadowCaster", mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.visible_camera = False
+    obj.visible_diffuse = False
+    obj.visible_glossy = False
+    obj.visible_transmission = False
+    obj.visible_volume_scatter = False
+    obj.visible_shadow = True
+    print(f"  Shadow caster: {len(verts):,} verts, {len(faces):,} faces", flush=True)
+    return obj
+
+
 def create_clay_material(config: dict) -> bpy.types.Material:
     """Create a Principled BSDF material with plaster/clay appearance."""
     mat = bpy.data.materials.new("ClayMaterial")
@@ -395,6 +444,17 @@ def main():
     log("\n[4/6] Setting up material...")
     material = create_clay_material(config)
     terrain.data.materials.append(material)
+
+    caster_path = config.get("caster_mask_path")
+    if caster_path or config.get("cast_shadows") == "buildings":
+        # Shadows from buildings only: the visible terrain is shaded by slope but
+        # blocks no light; the hidden caster (if any) supplies the building shadows.
+        terrain.visible_shadow = False
+        if caster_path:
+            caster = build_shadow_caster(heightmap, np.load(caster_path), config)
+            if caster is not None:
+                caster.data.materials.append(material)
+        log("  Shadows: buildings only")
 
     log("\n[5/6] Setting up camera and lighting...")
     setup_camera(config, terrain)

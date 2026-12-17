@@ -12,6 +12,7 @@ import os
 import geopandas as gpd
 from typing import Optional, Tuple
 from map_data import MapData
+import osm_layer
 from route_overlay import RouteGeometry, load_gpx_track, render_route_layer
 import circle_area
 from config_io import CONFIG_PATH, dumps_config
@@ -134,6 +135,7 @@ def _water_body_polygons_for_dem(water_layer, map_data):
             use_cache=map_data.use_cache_water,
             state_polygon=map_data.location_polygon,
             water_filter_config=map_data.location_config.get('water_filter_config', None),
+            water_mask_config=map_data.location_config.get('water_mask_config', None),
         )
     except Exception as e:
         print(f"Could not load water features for nodata fill ({e}); interpolating everything.")
@@ -420,8 +422,22 @@ def _recommend_print_size(px_w: int, px_h: int) -> dict:
     }
 
 
-def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) -> np.ndarray:
+def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str,
+                             building_relief: Optional[np.ndarray] = None,
+                             water_mask: Optional[np.ndarray] = None) -> np.ndarray:
     """Render a clay/plaster hillshade using Blender Cycles.
+
+    ``building_relief``: building heights in the DEM's horizontal units (see
+    osm_layer.building_relief). The terrain is normalized to its own range, so these
+    are added after normalization, at true proportion to the map's width.
+
+    ``blender_config.cast_shadows``: ``"all"`` (default) or ``"buildings"``. With
+    ``"buildings"`` the terrain is still shaded by slope but casts no shadows, so on a
+    flat, heavily exaggerated city a few-meter rail embankment no longer throws a
+    shadow hundreds of meters long. Only buildings cast shadows on land; the land's
+    shadows on water (``water_mask``) are computed in numpy (sun_shadow.py) and
+    darkened by ``land_shadow_on_water`` (0 = no shadow, 1 = black; default 0.40, which matches
+    Blender's own shadowed-to-lit ratio for this clay material).
 
     Returns an HxWx3 uint8 RGB numpy array matching the DEM dimensions.
     """
@@ -446,6 +462,10 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
 
     vertical_exag = hillshade_config.get("vertical_exaggeration", 2.0)
     dem_values = dem_values * vertical_exag
+    cast_shadows = blender_cfg.get("cast_shadows", "all")
+    if cast_shadows not in ("all", "buildings"):
+        raise ValueError(f"blender_config.cast_shadows must be 'all' or 'buildings', not {cast_shadows!r}")
+    buildings_only = cast_shadows == "buildings"
 
     aspect_ratio_src = h / w  # rows / cols
 
@@ -461,6 +481,10 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
     # Empirical peak cost: ~0.9 KB per source mesh vertex (Blender mesh + Cycles
     # triangulation + BVH); ~80 B per output pixel (film + OpenImageDenoise).
     mesh_vertex_budget = int(usable_gb * 0.5 * (1024 ** 3) / 900)
+    if buildings_only and building_relief is not None:
+        # The shadow-casting copy of the buildings is a second mesh; share the budget.
+        caster_frac = float(np.count_nonzero(building_relief)) / building_relief.size
+        mesh_vertex_budget = int(mesh_vertex_budget / (1.0 + 1.3 * caster_frac))
     render_pixel_budget = int(usable_gb * 0.4 * (1024 ** 3) / 80)
     print(f"  System RAM: {ram_gb:.0f} GB | usable for Blender: ~{usable_gb:.1f} GB")
     print(f"  Budgets -> mesh: {mesh_vertex_budget / 1e6:.1f}M verts, "
@@ -515,10 +539,14 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
         mesh_w, mesh_h = int(mesh_w * s), int(mesh_h * s)
     mesh_w, mesh_h = min(mesh_w, w), min(mesh_h, h)  # never upsample the source DEM
 
+    if building_relief is not None:
+        building_relief = np.asarray(building_relief, dtype=np.float32).reshape(h, w)
     if (mesh_h, mesh_w) != (h, w):
         from scipy.ndimage import zoom as scipy_zoom
 
-        dem_values = scipy_zoom(dem_values, (mesh_h / h, mesh_w / w), order=1)
+        dem_values = scipy_zoom(dem_values, (mesh_h / h, mesh_w / w), order=1, mode="nearest")
+        if building_relief is not None:
+            building_relief = scipy_zoom(building_relief, (mesh_h / h, mesh_w / w), order=0, mode="nearest")
         print(f"  Downsampled DEM/mesh: ({h},{w}) -> {dem_values.shape} "
               f"({dem_values.shape[0] * dem_values.shape[1] / 1e6:.2f}M verts)")
 
@@ -529,6 +557,16 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
         heightmap = np.zeros_like(dem_values)
     else:
         heightmap = (dem_values - elev_min) / elev_range
+
+    terrain_heightmap = heightmap.copy() if buildings_only else None
+    if building_relief is not None:
+        # Blender maps heightmap 1.0 to z_scale * plane width, and the plane spans the
+        # DEM's full width; buildings may rise above 1.0.
+        map_width = w * abs(float(dem_data.rio.resolution()[0]))
+        z_fraction = float(blender_cfg.get("z_scale", 0.25))
+        heightmap = heightmap + building_relief / (map_width * z_fraction)
+        print(f"  Buildings added: max {float(building_relief.max()) / (map_width * z_fraction):.2f} "
+              f"x terrain range")
 
     mesh_h, mesh_w = heightmap.shape
     aspect_ratio = mesh_h / mesh_w
@@ -545,6 +583,30 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
 
     heightmap_path = os.path.join(blender_output_dir, "_heightmap.npy")
     np.save(heightmap_path, heightmap)
+
+    caster_mask_path = None
+    land_light = None
+    if buildings_only:
+        if building_relief is not None:
+            caster = np.pad(building_relief > 0, ((pad_h, pad_h), (pad_w, pad_w)), mode="edge")
+            caster_mask_path = os.path.join(blender_output_dir, "_caster_mask.npy")
+            np.save(caster_mask_path, caster)
+            print(f"  Shadows from buildings only: {int(caster.sum()):,} caster cells")
+        else:
+            print("  Shadows from buildings only, but there are no buildings: land casts no shadows")
+        if water_mask is not None and np.any(water_mask):
+            import sun_shadow
+            z_fraction = float(blender_cfg.get("z_scale", 0.25))
+            t_pad = np.pad(terrain_heightmap, ((pad_h, pad_h), (pad_w, pad_w)), mode="edge")
+            land_light = sun_shadow.light_fraction(
+                t_pad * z_fraction * 10.0, 10.0 / (padded_w - 1),
+                float(hillshade_config.get("sun_azimuth", 315)),
+                float(hillshade_config.get("sun_altitude", 30)),
+                float(blender_cfg.get("sun_angle", 8.0)),
+            )[pad_h:pad_h + mesh_h, pad_w:pad_w + mesh_w]
+            np.save(os.path.join(blender_output_dir, "_land_light.npy"), land_light)
+            np.save(os.path.join(blender_output_dir, "_terrain_heightmap.npy"), t_pad)
+        del terrain_heightmap
 
     render_config = {
         "output_dir": blender_output_dir,
@@ -564,6 +626,8 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
         "render_resolution_y": render_h,
         "tile_size": blender_cfg.get("tile_size", 2048),
         "save_grayscale": blender_cfg.get("save_grayscale", False),
+        "caster_mask_path": os.path.abspath(caster_mask_path) if caster_mask_path else None,
+        "cast_shadows": cast_shadows,
         "padding": {
             "original_h": mesh_h,
             "original_w": mesh_w,
@@ -695,6 +759,20 @@ def create_blender_hillshade(dem_data, hillshade_config: dict, output_dir: str) 
     if rec_path:
         print(f"  (saved to {rec_path})")
     print("  " + "-" * 58)
+
+    if land_light is not None:
+        # Darken water where the land shades it (the render only has building shadows).
+        rw, rh = rgb_img.size
+        light = np.asarray(Image.fromarray(land_light.astype(np.float32), "F").resize(
+            (rw, rh), Image.Resampling.BILINEAR))
+        wm = np.asarray(Image.fromarray(np.asarray(water_mask, dtype=bool).reshape(h, w).astype(np.uint8) * 255,
+                                        "L").resize((rw, rh), Image.Resampling.NEAREST)) > 0
+        dark = float(blender_cfg.get("land_shadow_on_water", 0.40))
+        rgb = np.asarray(rgb_img.convert("RGB")).astype(np.float32)
+        factor = 1.0 - dark * (1.0 - light[wm])
+        rgb[wm] *= factor[:, None]
+        rgb_img = Image.fromarray(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), "RGB")
+        print(f"  Land shadows on water: {np.mean(light[wm] < 0.95):.1%} of water pixels shaded")
 
     result = np.array(rgb_img.convert("RGB")).astype(np.uint8)
 
@@ -1406,6 +1484,12 @@ def generate_map(create_debug_grid=False,
     
     # Interpolate NaN values within state boundary. This is slow on DEMs with
     # large nodata areas (e.g. a lake), so the filled result is cached separately.
+    # The fill flattens water bodies, so it depends on which water polygons are used.
+    water_mask_config = map_data.location_config.get('water_mask_config')
+    if water_mask_config:
+        import hashlib
+        blob = json.dumps(water_mask_config, sort_keys=True).encode()
+        map_data.cache_tags['dem_filled'] = "w" + hashlib.sha1(blob).hexdigest()[:8]
     if dem_from_cache and map_data.cache_exists('dem_filled'):
         print("Loading nodata-filled DEM from cache...")
         map_data.dem_data = map_data.load_from_cache('dem_filled')
@@ -1533,7 +1617,8 @@ def generate_map(create_debug_grid=False,
             dem_data=map_data.dem_data,
             use_cache=map_data.use_cache_water,
             state_polygon=map_data.location_polygon,
-            water_filter_config=water_filter_config
+            water_filter_config=water_filter_config,
+            water_mask_config=map_data.location_config.get('water_mask_config', None),
         )
 
         # save water mask to image
@@ -1541,6 +1626,22 @@ def generate_map(create_debug_grid=False,
             save_to_image(map_data.water_mask, 'water_mask_debug', map_data)
         else:
             print("No water mask; rendering without water.")
+
+    # --- OSM BRIDGES / BUILDINGS ---
+    # Bare-earth DEMs have no bridge decks or buildings. Bridges become land at their
+    # approaches' height (and stop being water); buildings are flattened to ground and
+    # kept as a separate height raster that the renderer adds on its own scale.
+    osm_cfg = osm_layer.osm_config(map_data.location_config)
+    if osm_cfg["enabled"]:
+        deck_mask, building_heights = osm_layer.apply_osm(map_data, water_mask=map_data.water_mask)
+        if deck_mask is not None and map_data.water_mask is not None:
+            map_data.water_mask = map_data.water_mask & ~deck_mask
+        if building_heights is not None and osm_cfg["buildings"]:
+            map_data.building_relief = osm_layer.building_relief(
+                building_heights, map_data.dem_data.rio.transform(), map_data.dem_data.rio.crs,
+                osm_cfg["building_exaggeration"])
+        # The hillshade now depends on OSM settings too; keep its cache separate.
+        map_data.cache_tags['hillshade'] = f"osm{osm_layer.config_tag(osm_cfg)}"
 
     # TEST ___________________
     # Debug: save raw DEM as image to check for artifacts
@@ -1550,6 +1651,12 @@ def generate_map(create_debug_grid=False,
     # dem_norm = ((dem_vals - np.nanmin(dem_vals)) / (np.nanmax(dem_vals) - np.nanmin(dem_vals)) * 255).astype(np.uint8)
     # Image.fromarray(dem_norm).save("debug_dem_raw.png")
 
+
+    cast_mode = (map_data.hillshade_config.get('blender_config') or {}).get('cast_shadows', 'all')
+    if cast_mode != 'all':
+        prev = map_data.cache_tags.get('hillshade')
+        map_data.cache_tags['hillshade'] = f"{prev}_" if prev else ""
+        map_data.cache_tags['hillshade'] += f"cast{cast_mode}"
 
     # --- HILLSHADE OR ELEVATION COLORING ---
     do_hillshade = map_data.common_config['do_hillshade']
@@ -1573,6 +1680,8 @@ def generate_map(create_debug_grid=False,
                     dem_data=map_data.dem_data,
                     hillshade_config=map_data.hillshade_config,
                     output_dir=map_data.output_dir,
+                    building_relief=map_data.building_relief,
+                    water_mask=map_data.water_mask,
                 )
                 print("Blender hillshade created successfully")
             except Exception as e:
@@ -1586,8 +1695,13 @@ def generate_map(create_debug_grid=False,
         else:
             print("Creating hillshade...")
             try:
+                hs_dem = map_data.dem_data
+                if map_data.building_relief is not None:
+                    # create_hillshade multiplies by the exaggeration; buildings keep their own scale.
+                    ve = float(map_data.hillshade_config['vertical_exaggeration']) or 1.0
+                    hs_dem = hs_dem + map_data.building_relief.reshape(hs_dem.shape) / ve
                 map_data.hillshade = create_hillshade(
-                    dem_data=map_data.dem_data,
+                    dem_data=hs_dem,
                     sun_azimuth=map_data.hillshade_config['sun_azimuth'],
                     sun_altitude=map_data.hillshade_config['sun_altitude'],
                     vertical_exaggeration=map_data.hillshade_config['vertical_exaggeration']

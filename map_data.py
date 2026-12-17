@@ -86,6 +86,10 @@ class MapData:
     route_overlay: Optional[Image.Image] = field(init=False, default=None)  # GPX route on a transparent layer
     route_geom: Optional[Any] = field(init=False, default=None)  # route_overlay.RouteGeometry
     route_config: Optional[dict] = field(init=False, default=None)
+    # OSM building heights in DEM horizontal units, added on top of the terrain by the renderer
+    building_relief: Optional[np.ndarray] = field(init=False, default=None)
+    # Extra cache-name suffix per component (e.g. hillshade depends on OSM settings)
+    cache_tags: dict = field(init=False, default_factory=dict)
 
     # Cache settings
     use_cache_dem: bool = True
@@ -221,7 +225,9 @@ class MapData:
         if extension is None:
             extension = self._get_default_extension(component)
         
-        filename = f"{self.location_name}_{component}_{bbox_str}{extension}"
+        tag = self.cache_tags.get(component)
+        suffix = f"_{tag}" if tag else ""
+        filename = f"{self.location_name}_{component}_{bbox_str}{suffix}{extension}"
         return os.path.join(self.cache_dir, filename)
 
     def _get_default_extension(self, component: str) -> str:

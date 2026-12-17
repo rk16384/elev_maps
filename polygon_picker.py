@@ -146,6 +146,13 @@ def load_initial(name: str, kind: str | None, base: str | None) -> dict:
         init["source"] = f"location_configs.json ({name})"
 
     gpx = ((entry or {}).get("route_config") or {}).get("gpx_path")
+    if kind == "map" and not gpx:
+        # No configured route: fall back to a GPX sitting in the map's folder.
+        map_dir = target_dir(kind, name, base)
+        found = sorted(p for p in map_dir.glob("*.gpx") if not p.name.startswith("._")) \
+            if map_dir.exists() else []
+        if found:
+            gpx = str(found[0])
     if kind == "map" and gpx:
         gpx_path = Path(gpx)
         if not gpx_path.is_absolute():

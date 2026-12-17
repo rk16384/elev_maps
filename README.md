@@ -384,6 +384,25 @@ Examples: **St. George Marathon**, **BigCottonwoodMarathon**. Same flow as State
 
 The paper's orientation follows the map's shape, so a wide race box gets landscape sheets. Don't copy another race's `<Location>_print_layout_settings.json` unless the map shapes match. St. George's is portrait.
 
+### City maps: buildings and bridges (OSM)
+
+USGS 3DEP is bare earth, so it has no buildings and no bridge decks. Over a river, the gap where a bridge was then gets painted as water. `osm_layer.py` adds both back from OpenStreetMap. Turn it on per location in `location_configs.json`:
+
+```json
+"osm_config": {"enabled": true, "building_exaggeration": 1.0},
+"water_mask_config": {"prefer_large_scale": true}
+```
+
+- **Bridges** become land at the height of the ground at each end, so the deck spans the river (or the expressway trench). Bridge pixels are taken out of the water mask. Road and rail bridges are used by default (`"bridge_kinds": ["highway", "railway"]`). Ways tagged as tunnels or indoor, like the Chicago Pedway, are skipped.
+- **Buildings** use the OSM `height` tag, or `building:levels` × `level_height_m` (3.5), or `default_building_height_m` (8). Each footprint is flattened to its ground level in the DEM.
+- **`building_exaggeration`** sets building height relative to the map's width: `1.0` is true proportion. It is separate from the terrain's `vertical_exaggeration` / `z_scale`, because a flat city needs far more terrain exaggeration than its buildings can take.
+- Features are downloaded from Overpass in tiles (`"tiles": 4` → 16 building requests) and cached in `maps/<Location>/osm_features/`. Delete that folder to download them again.
+- The hillshade cache name includes a hash of these settings, so changing them re-renders the map without you deleting anything.
+
+**Shadows from buildings only.** A flat city gets exaggerated about 100× to fill the relief, so a 5 m rail embankment throws a shadow hundreds of meters long. Set `"cast_shadows": "buildings"` in `hillshade_config.blender_config` to stop that: the terrain is still shaded by slope but casts no shadows, and only buildings cast them on land. Water still gets the land's shadows. They're computed in `sun_shadow.py` from the same sun and sun-disc size, and darkened by `land_shadow_on_water` (default `0.40`, which matches Blender's own shadow-to-lit ratio). The default `"all"` renders the way it always has.
+
+**River width.** NHD returns river *area* polygons, which are never buffered; only centerlines get a width (`river_line_buffer_m` 100 / `stream_line_buffer_m` 50 in `water_mask_config`). NHD also returns a coarse medium-resolution copy of most rivers and lakes. `"prefer_large_scale": true` drops those copies wherever a high-resolution polygon overlaps them.
+
 ---
 
 ## Which print tool is which
